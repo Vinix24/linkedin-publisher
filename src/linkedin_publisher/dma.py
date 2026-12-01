@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -27,7 +28,9 @@ TIMEOUT = 60
 DEFAULT_OUT = "dma-data"
 
 END = "end_of_pages"
-NO_DATA = "no_data_yet"          # HTTP 404 "No data found": LinkedIn has not processed it yet
+NO_DATA = "no_data_yet"          # HTTP 404 "No data found" on the first page: not prepared yet
+UNREADABLE = "unreadable_answer"
+BAD_LINK = "bad_next_link"
 DATE_FORMATS = ("%Y/%m/%d %H:%M:%S UTC", "%Y-%m-%d %H:%M:%S UTC", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S",
                 "%Y/%m/%d", "%Y-%m-%d", "%m/%d/%y, %I:%M %p")
 
@@ -120,25 +123,74 @@ def finish(out: Path, run_id: str, partial: Path, manifest: dict[str, Any], comp
 
 
 def get_json(url: str, tokens: dict[str, Any], params: dict[str, Any]) -> tuple[Any, str | None]:
-    """One GET. Returns (body, None) on 200, or (None, stop reason) otherwise. No body text is kept."""
+    """One GET. Returns (body, None) on 200, or (None, stop reason) otherwise. No body text is kept.
+
+    A 404 whose answer says "No data found" is the reason NO_DATA. Any other 404 is ``http_404``."""
     try:
         resp = requests.get(url, headers=headers(tokens), params=params, timeout=TIMEOUT)
     except requests.RequestException:
         return None, "network_error"
     if resp.status_code == 404:
-        return None, NO_DATA
+        return None, NO_DATA if "no data found" in (resp.text or "").casefold() else "http_404"
     if resp.status_code != 200:
         return None, f"http_{resp.status_code}"
     try:
         body = resp.json()
     except ValueError:
-        return None, "unreadable_answer"
-    return (body, None) if isinstance(body, dict) else (None, "unreadable_answer")
+        return None, UNREADABLE
+    return (body, None) if isinstance(body, dict) else (None, UNREADABLE)
+
+
+def snapshot_rows(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The rows of a snapshot page, or None when the page is not readable: ``elements`` must be a list of
+    objects and each must hold ``snapshotData``, a list of objects. An empty list is a valid empty page."""
+    elements = body.get("elements")
+    if not isinstance(elements, list):
+        return None
+    rows: list[dict[str, Any]] = []
+    for element in elements:
+        data = element.get("snapshotData") if isinstance(element, dict) else None
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            return None
+        rows.extend(data)
+    return rows
+
+
+def changelog_events(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The events of a change log page, or None when ``elements`` is not a list of objects."""
+    elements = body.get("elements")
+    if not isinstance(elements, list) or not all(isinstance(event, dict) for event in elements):
+        return None
+    return elements
+
+
+def next_page(body: dict[str, Any]) -> tuple[bool, int | None]:
+    """The next-link of a snapshot page: (has a link, the page number it names). The number is None when
+    the link is not usable: it points off the API host or carries no whole page number. In a snapshot
+    ``start`` is a page number, not an offset, and only that number is taken from the link: the request
+    is always built here, on the host this tool knows."""
+    paging = body.get("paging")
+    links = paging.get("links") if isinstance(paging, dict) else None
+    link = next((item for item in links or [] if isinstance(item, dict) and item.get("rel") == "next"), None)
+    if link is None:
+        return False, None
+    href = link.get("href")
+    if not isinstance(href, str):
+        return True, None
+    api_host = urllib.parse.urlparse(API_BASE)
+    target = urllib.parse.urlparse(href)
+    if (target.scheme or target.netloc) and (target.scheme, target.netloc) != (api_host.scheme, api_host.netloc):
+        return True, None
+    values = urllib.parse.parse_qs(target.query).get("start", [])
+    if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
+        return True, None
+    return True, int(values[0])
 
 
 def next_start(body: dict[str, Any], last_start: int) -> int | None:
-    """The start of the next page, or None at the last page. Taken from paging.start + paging.count when
-    paging.links has a rel=next. The link itself is never followed: the host stays the one this tool knows."""
+    """The change log: the start of the next page, or None at the last page. There ``start`` is an offset,
+    taken from paging.start + paging.count when paging.links has a rel=next. The link itself is never
+    followed: the host stays the one this tool knows."""
     paging = body.get("paging")
     if not isinstance(paging, dict):
         return None
@@ -168,28 +220,45 @@ def snapshot(cfg: Config, tokens: dict[str, Any], domains: list[str], out: Path,
             continue
         entry = {"rows": 0, "pages": 0, "stop": END}
         dates = DateRange()
-        start, seen_starts = 0, set()
+        page_number, seen_pages = 0, set()
         with (partial / f"{domain}.jsonl").open("w", encoding="utf-8") as fh:
             for _page in range(MAX_PAGES):
                 body, stop = get_json(f"{API_BASE}/memberSnapshotData", tokens,
-                                      {"q": "criteria", "domain": domain, "start": start})
+                                      {"q": "criteria", "domain": domain, "start": page_number})
                 if stop:
+                    # LinkedIn marks the end with a "No data found" answer: read until it comes. Without
+                    # a page read it means the domain is not prepared yet. Any other 404 is an error.
+                    if entry["pages"] == 0 and stop in (NO_DATA, "http_404"):
+                        stop = NO_DATA
+                    elif entry["pages"] > 0 and stop == NO_DATA:
+                        stop = END
                     entry["stop"] = stop
                     break
-                entry["pages"] += 1
-                for element in body.get("elements") or []:
-                    for row in (element.get("snapshotData") or []) if isinstance(element, dict) else []:
-                        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-                        entry["rows"] += 1
-                        dates.add(row)
-                seen_starts.add(start)
-                following = next_start(body, start)
-                if following is None:
+                rows = snapshot_rows(body)
+                if rows is None:
+                    entry["stop"] = UNREADABLE
                     break
-                if following in seen_starts or following < 0:
+                entry["pages"] += 1
+                for row in rows:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    entry["rows"] += 1
+                    dates.add(row)
+                seen_pages.add(page_number)
+                linked, following = next_page(body)
+                if linked and following is None:
+                    entry["stop"] = BAD_LINK
+                    break
+                if following is None:
+                    # No link. The documentation warns that paging can be incomplete after offline
+                    # processing, so an empty page ends the read and a page with rows is followed by
+                    # the next number, until the no-data answer.
+                    if not rows:
+                        break
+                    following = page_number + 1
+                if following in seen_pages:
                     entry["stop"] = "paging_stuck"
                     break
-                start = following
+                page_number = following
             else:
                 entry["stop"] = "page_limit"
         entry.update(dates.as_dict())
@@ -222,10 +291,12 @@ def changelog(cfg: Config, tokens: dict[str, Any], out: Path, since: int | None 
             if stop:
                 entry["stop"] = stop
                 break
+            events = changelog_events(body)
+            if events is None:
+                entry["stop"] = UNREADABLE
+                break
             entry["pages"] += 1
-            for event in body.get("elements") or []:
-                if not isinstance(event, dict):
-                    continue
+            for event in events:
                 event_id = event.get("id")
                 if event_id is not None:
                     if event_id in seen_ids:

@@ -150,6 +150,19 @@ def _notify_command(data: dict) -> tuple[str, ...]:
     return _command(data, "notify") if "command" in data else ()
 
 
+def _one_token_file_per_app(files: dict[str, Path | None]) -> None:
+    """Two apps with one token file would hand the login of one app to the other. Refused, whether the
+    paths are spelled alike, resolve alike or are the same file on disk."""
+    named = [(app, path) for app, path in files.items() if path is not None]
+    for index, (app, path) in enumerate(named):
+        for other, other_path in named[index + 1:]:
+            same = path == other_path or (path.exists() and other_path.exists()
+                                          and os.path.samefile(path, other_path))
+            if same:
+                raise ConfigError(f"The {app} app and the {other} app use the same token file ({path}). "
+                                  "Give each app its own tokens_file.")
+
+
 def _seconds(value: object, where: str, default: float) -> float:
     if value is None:
         return default
@@ -301,12 +314,20 @@ def load_config(explicit: str | None = None) -> Config:
     if pages and PAGE_SCOPE not in scopes.split():
         scopes += f" {PAGE_SCOPE}"
 
+    tokens_file = resolve("tokens_file", ".linkedin-tokens.json")
+    community_tokens_file = (resolve("tokens_file", ".linkedin-community-tokens.json", community)
+                             if community is not None else None)
+    portability_tokens_file = (resolve("tokens_file", ".linkedin-portability-tokens.json", portability)
+                               if portability is not None else None)
+    _one_token_file_per_app({"main": tokens_file, "community": community_tokens_file,
+                             "portability": portability_tokens_file})
+
     return Config(
         root=root,
         queue_dir=resolve("queue", "queue"),
         published_dir=resolve("published", "published"),
         env_file=resolve("env_file", ".env"),
-        tokens_file=resolve("tokens_file", ".linkedin-tokens.json"),
+        tokens_file=tokens_file,
         receipts_dir=resolve("receipts", ".receipts"),
         lock_file=resolve("lock_file", ".publisher.lock"),
         log_file=resolve("log_file", "publisher.log"),
@@ -334,13 +355,11 @@ def load_config(explicit: str | None = None) -> Config:
                                        "checks.timeout_seconds", 15),
         external_route_field=route_field,
         external_route_text=route_text,
-        community_tokens_file=resolve("tokens_file", ".linkedin-community-tokens.json", community)
-        if community is not None else None,
+        community_tokens_file=community_tokens_file,
         community_scopes=scopes,
         comment_delay_minutes=_comment_delay(community or {}),
         pages=pages,
-        portability_tokens_file=resolve("tokens_file", ".linkedin-portability-tokens.json", portability)
-        if portability is not None else None,
+        portability_tokens_file=portability_tokens_file,
         portability_scopes=portability_scopes,
         portability_domains=portability_domains,
     )

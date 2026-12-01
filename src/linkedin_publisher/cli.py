@@ -993,7 +993,8 @@ def build_parser() -> argparse.ArgumentParser:
     snap = dma_sub.add_parser("snapshot", help="download whole domains, for example INBOX; only domains "
                                                 "named in [portability].domains")
     snap.add_argument("--domain", action="append", required=True, metavar="NAME", help="a domain; repeat it")
-    chg = dma_sub.add_parser("changelog", help="download the change log of the last 28 days")
+    chg = dma_sub.add_parser("changelog", help="download the change log of the last 28 days; every resource, "
+                                                "[portability].domains does not apply to it")
     chg.add_argument("--since", type=int, metavar="EPOCH_MS", help="only events from this time (milliseconds)")
     for dma_parser in (snap, chg):
         dma_parser.add_argument("--out", default=dma.DEFAULT_OUT, metavar="DIR",
