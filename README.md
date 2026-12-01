@@ -425,7 +425,8 @@ linkedin-publisher dma changelog --out ~/linkedin-data [--since EPOCH_MS]
   `paging_stuck`, `page_limit` and `not_started`. A 429 stops the whole run at once and is not retried.
 - **Sign-in errors.** `auth` and `refresh` show a fixed message with the HTTP status and the command to
   run again, never what LinkedIn sent back. Each token file names its app, and a token of another app is
-  refused. Two apps cannot share a token file: the configuration is refused.
+  refused. A portability token that does not name its app (one saved before 0.11.1) is not used: run
+  `auth --app portability` again. Two apps cannot share a token file: the configuration is refused.
 - **The change log goes back 28 days only.** Fetch it more often than that, with overlap, and
   de-duplicate on the event `id` when you merge runs. Within one run the tool already drops repeats.
 - **Default folder.** Without `--out` the folder is `dma-data/`, and `.gitignore` covers it. Keep
