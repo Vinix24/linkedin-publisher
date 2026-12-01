@@ -14,7 +14,7 @@ from pathlib import Path
 
 import requests
 
-from . import (__version__, api, approval, checks, claims, cloud, firstcomment, linkcomment, littletext,
+from . import (__version__, api, approval, checks, claims, cloud, dma, firstcomment, linkcomment, littletext,
                measures, precheck, postqueue as queue, schedule, templates)
 from .config import DEFAULT_CONFIG_NAME, Config, ConfigError, load_config
 
@@ -96,7 +96,8 @@ def token_line(cfg: Config, app: str = "main") -> str | None:
     days = api.token_days_left(cfg, app=app)
     if days is None:
         return None
-    label = "Access token" if app == "main" else "Community access token"
+    label = {"main": "Access token", "community": "Community access token",
+             "portability": "Portability access token"}[app]
     command = api.auth_command(app)
     if days <= 0:
         return f"{label} has EXPIRED. Run '{command}'."
@@ -142,6 +143,23 @@ def cmd_init(target: Path, github: bool = False, tz_name: str | None = None) -> 
     print("  4. Queue a post (status: queued, a slot) and git push. Keep the repository private.")
 
 
+def cmd_dma(cfg: Config, args: argparse.Namespace) -> int:
+    """Download your own LinkedIn data. Exit 0 when complete, 3 when the run stayed a .partial folder."""
+    if args.dma_command == "snapshot":
+        dma.check_domains(cfg, args.domain)
+    api.refuse_in_a_test_run()
+    log = make_log(cfg)
+    creds = api.load_credentials(cfg, "portability")
+    tokens = api.ensure_access_token(cfg, creds, api.read_tokens(cfg, "portability"), log, "portability")
+    out = Path(args.out).expanduser()
+    if args.dma_command == "snapshot":
+        folder, complete = dma.snapshot(cfg, tokens, args.domain, out, print)
+    else:
+        folder, complete = dma.changelog(cfg, tokens, out, args.since, print)
+    print(f"{'Complete' if complete else 'INCOMPLETE, left as a .partial folder'}: {folder}")
+    return 0 if complete else 3
+
+
 def cmd_status(cfg: Config, online: bool = False, fail_days: int | None = None) -> int:
     try:
         queue_state = f"{len(queue.queue_files(cfg))} posts"
@@ -156,6 +174,9 @@ def cmd_status(cfg: Config, online: bool = False, fail_days: int | None = None) 
     print(token_line(cfg) or "No tokens yet. Run 'linkedin-publisher auth'.")
     if cfg.community_tokens_file is not None:
         print(token_line(cfg, "community") or f"No community tokens yet. Run '{api.auth_command('community')}'.")
+    if cfg.portability_tokens_file is not None:
+        print(token_line(cfg, "portability")
+              or f"No portability tokens yet. Run '{api.auth_command('portability')}'.")
     for name, urn in cfg.pages.items():
         print(f"page:      {name} ({urn})")
     if cfg.pages:
@@ -966,7 +987,17 @@ def build_parser() -> argparse.ArgumentParser:
     refresh = sub.add_parser("refresh", help="refresh the access token if a refresh token exists")
     for parser_with_app in (auth, refresh):
         parser_with_app.add_argument("--app", choices=api.APPS, default="main",
-                                     help="main (default) or the optional community app")
+                                     help="main (default), or the optional community or portability app")
+    data = sub.add_parser("dma", help="download your own LinkedIn data (Member Data Portability API)")
+    dma_sub = data.add_subparsers(dest="dma_command", required=True)
+    snap = dma_sub.add_parser("snapshot", help="download whole domains, for example INBOX; only domains "
+                                                "named in [portability].domains")
+    snap.add_argument("--domain", action="append", required=True, metavar="NAME", help="a domain; repeat it")
+    chg = dma_sub.add_parser("changelog", help="download the change log of the last 28 days")
+    chg.add_argument("--since", type=int, metavar="EPOCH_MS", help="only events from this time (milliseconds)")
+    for dma_parser in (snap, chg):
+        dma_parser.add_argument("--out", default=dma.DEFAULT_OUT, metavar="DIR",
+                                help=f"folder for the runs (default: {dma.DEFAULT_OUT}); keep it outside a repository")
     status = sub.add_parser("status", help="show paths, queue size and token lifetime")
     status.add_argument("--online", action="store_true",
                         help="also ask LinkedIn whether the token works (read-only, posts nothing)")
@@ -1033,6 +1064,8 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "refresh":
             api.ensure_access_token(cfg, api.load_credentials(cfg, args.app),
                                     api.read_tokens(cfg, args.app), make_log(cfg), args.app)
+        elif command == "dma":
+            return cmd_dma(cfg, args)
         elif command == "status":
             return cmd_status(cfg, args.online, args.fail_days)
         elif command == "schedule":

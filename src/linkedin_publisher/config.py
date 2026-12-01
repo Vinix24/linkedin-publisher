@@ -27,6 +27,9 @@ COMMUNITY_SCOPES = ("r_basicprofile w_member_social w_member_social_feed "
                     "r_member_postAnalytics r_member_profileAnalytics")
 # Posting as a page. Asked for only when a page is configured, so a community login without pages keeps its scopes.
 PAGE_SCOPE = "w_organization_social"
+# The Member Data Portability API (Member). Configurable in [portability] scopes, in case LinkedIn renames it.
+PORTABILITY_SCOPE = "r_dma_portability_self_serve"
+DOMAIN_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 ORGANIZATION_RE = re.compile(r"urn:li:organization:[1-9][0-9]*")    # an id, so no leading zero
 
 
@@ -95,6 +98,9 @@ class Config:
     community_tokens_file: Path | None = None
     community_scopes: str = COMMUNITY_SCOPES
     comment_delay_minutes: int = 0
+    portability_tokens_file: Path | None = None
+    portability_scopes: str = PORTABILITY_SCOPE
+    portability_domains: tuple[str, ...] = ()
     pages: dict[str, str] = field(default_factory=dict)     # page name -> organization URN
 
 
@@ -204,6 +210,17 @@ def _community_scopes(community: dict) -> str:
     return " ".join(scopes.split())
 
 
+def _portability(table: dict) -> tuple[str, tuple[str, ...]]:
+    scopes = table.get("scopes", PORTABILITY_SCOPE)
+    if not isinstance(scopes, str) or not scopes.split():
+        raise ConfigError("portability.scopes must be a space-separated string of scopes")
+    domains = table.get("domains", [])
+    if not isinstance(domains, list) or not all(isinstance(d, str) and DOMAIN_RE.match(d) for d in domains):
+        raise ConfigError("portability.domains must be a list of upper case domain names, for example "
+                          '["INBOX", "CONNECTIONS"]')
+    return " ".join(scopes.split()), tuple(dict.fromkeys(domains))
+
+
 def _pages(data: object, community: dict | None) -> dict[str, str]:
     """One [pages.NAME] table per company page, with the organization URN it posts as."""
     if not isinstance(data, dict):
@@ -275,6 +292,10 @@ def load_config(explicit: str | None = None) -> Config:
     community = data.get("community")
     if community is not None and not isinstance(community, dict):
         raise ConfigError("community must be a table, for example [community]")
+    portability = data.get("portability")
+    if portability is not None and not isinstance(portability, dict):
+        raise ConfigError("portability must be a table, for example [portability]")
+    portability_scopes, portability_domains = _portability(portability or {})
     pages = _pages(data.get("pages", {}), community)
     scopes = _community_scopes(community or {})
     if pages and PAGE_SCOPE not in scopes.split():
@@ -318,4 +339,8 @@ def load_config(explicit: str | None = None) -> Config:
         community_scopes=scopes,
         comment_delay_minutes=_comment_delay(community or {}),
         pages=pages,
+        portability_tokens_file=resolve("tokens_file", ".linkedin-portability-tokens.json", portability)
+        if portability is not None else None,
+        portability_scopes=portability_scopes,
+        portability_domains=portability_domains,
     )

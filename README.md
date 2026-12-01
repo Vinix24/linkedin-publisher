@@ -357,6 +357,85 @@ linkedin-publisher comment \
 A usage error exits 2 as well, without a JSON line, and sends nothing. After exit 1, treat a
 `comment-attempt` receipt as unclear.
 
+## Download your own LinkedIn data (optional)
+
+LinkedIn's Member Data Portability API lets you fetch your own data with your own app: your
+messages, connections, posts and more. This tool can do that and writes plain files on your
+computer. It sends nothing on and shows no content: the terminal, the log and the manifest hold
+counts, domain names, times and stop reasons only.
+
+**Who can use it.** LinkedIn offers this API only to members in the European Economic Area and
+Switzerland, under the Digital Markets Act. Use is bound by LinkedIn's Member Data Portability API
+Terms, which you accept when you request the product. Read them before you start.
+
+### Get access
+
+1. **Create an app** at <https://www.linkedin.com/developers/apps/new>. LinkedIn wants a Page for
+   an app. For this product it asks you to use its default company page for Member Data
+   Portability (Member), and not to create a new Page.
+2. **Products tab.** Request access to *Member Data Portability API (Member)* and accept its terms.
+3. **Auth tab.** Add exactly `http://localhost:8765/callback` under *Authorized redirect URLs*.
+4. Put its credentials in `.env` under their own keys. No other app's keys are ever used for it:
+   ```
+   LINKEDIN_PORTABILITY_CLIENT_ID=...
+   LINKEDIN_PORTABILITY_CLIENT_SECRET=...
+   ```
+5. Add `[portability]` to `publisher.toml`:
+   ```toml
+   [portability]
+   tokens_file = ".linkedin-portability-tokens.json"   # default
+   domains = ["INBOX", "CONNECTIONS"]                  # the only domains this tool will fetch
+   ```
+6. Run `linkedin-publisher auth --app portability` in a browser signed in as yourself.
+   `refresh --app portability` works like `refresh`. When there is no refresh token, it says so and
+   tells you to run `auth --app portability` again.
+
+The scope is `r_dma_portability_self_serve`, the one LinkedIn names for this product. If LinkedIn
+ever renames it, set `scopes = "..."` in `[portability]`.
+
+### Commands
+
+```
+linkedin-publisher dma snapshot --domain INBOX --domain CONNECTIONS --out ~/linkedin-data
+linkedin-publisher dma changelog --out ~/linkedin-data [--since EPOCH_MS]
+```
+
+- **The allowlist.** A domain that `[portability].domains` does not name is refused before any
+  call. A snapshot can hold sensitive domains such as invoices, phone numbers, applications and
+  sign-in addresses. Name a domain only when you mean to download it.
+- **Output.** Every run gets a folder named by its start time. A snapshot writes one
+  `<DOMAIN>.jsonl` per domain (one row per line) and a `manifest.json`: per domain the rows, the
+  pages, why it stopped and, where the rows carry a date field, the oldest and newest date.
+  `changelog` writes `changelog.jsonl` and a manifest with counts per resource and method.
+- **The `.partial` rule.** A run writes into `<run-id>.partial`. Only when every domain you asked for
+  was read to its last page (`end_of_pages`) is the folder renamed to `<run-id>`. Otherwise it stays
+  `.partial` and the command exits with code 3. Other stop reasons are `no_data_yet` (LinkedIn answered
+  404 "No data found": it has not processed that domain yet), `http_<code>`, `network_error`,
+  `paging_stuck` and `not_started`. A 429 stops the whole run at once and is not retried. Read only
+  folders without `.partial`.
+- **The change log goes back 28 days only.** Fetch it more often than that, with overlap, and
+  de-duplicate on the event `id` when you merge runs. Within one run the tool already drops repeats.
+- **Default folder.** Without `--out` the folder is `dma-data/`, and `.gitignore` covers it. Keep
+  your real output outside any repository.
+
+### Recipe: incoming messages
+
+1. `dma snapshot --domain INBOX` for the history.
+2. `dma changelog` for recent messages: the events with `resourceName` `messages`. Run it at least
+   every two weeks, with `--since` a few days before your last run.
+
+The INBOX snapshot can lag far behind. Open `manifest.json` and look at the newest date: that is
+how recent the snapshot is, and the change log has to cover everything after it.
+
+### Your responsibility
+
+INBOX holds personal data of other people: their names and what they wrote to you. You are the one
+responsible for it under the GDPR. Store the output where only you can read it, outside a
+repository, and delete what you no longer need.
+
+The numbers the API wants: header `Linkedin-Version: 202312` and `X-Restli-Protocol-Version: 2.0.0`
+(`API_VERSION` in `src/linkedin_publisher/dma.py`).
+
 ## Write a post
 
 ```markdown
@@ -980,7 +1059,7 @@ approvals, the measured number, the checks against a local web server, the prech
 the schedule files and the generated workflows. The calls to LinkedIn
 itself are not unit tested. `status --online` is the safe way to check them.
 
-A test run cannot post. `publish`, `place_comment`, `place_reply` and `read_comments` refuse while
+A test run cannot post. `publish`, `place_comment`, `place_reply`, `read_comments` and the `dma` downloads refuse while
 pytest runs, and every request to a host other than this machine fails the test.
 
 ## License

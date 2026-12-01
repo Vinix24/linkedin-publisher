@@ -32,11 +32,12 @@ DOCUMENT_READY_SECONDS = 10 * 60
 DOCUMENT_POLL_SECONDS = 5
 SCOPES = "openid profile w_member_social"
 
-APPS = ("main", "community")
+APPS = ("main", "community", "portability")
 # The main keys are never read for the community app, so a LINKEDIN_CLIENT_ID in the environment
 # cannot send its login to the wrong app.
 CREDENTIAL_KEYS = {"main": ("LINKEDIN_CLIENT_ID", "LINKEDIN_CLIENT_SECRET"),
-                   "community": ("LINKEDIN_COMMUNITY_CLIENT_ID", "LINKEDIN_COMMUNITY_CLIENT_SECRET")}
+                   "community": ("LINKEDIN_COMMUNITY_CLIENT_ID", "LINKEDIN_COMMUNITY_CLIENT_SECRET"),
+                   "portability": ("LINKEDIN_PORTABILITY_CLIENT_ID", "LINKEDIN_PORTABILITY_CLIENT_SECRET")}
 
 Log = Callable[[str], None]
 
@@ -95,12 +96,17 @@ def client_pair(creds: dict[str, str], app: str) -> tuple[str, str]:
 
 
 def auth_command(app: str) -> str:
-    return "linkedin-publisher auth" + (" --app community" if app == "community" else "")
+    return "linkedin-publisher auth" + (f" --app {app}" if app != "main" else "")
 
 
 def tokens_path(cfg: Config, app: str = "main") -> Path:
     if app == "main":
         return cfg.tokens_file
+    if app == "portability":
+        if cfg.portability_tokens_file is None:
+            raise PublisherError("The portability app is not configured. Add a [portability] section "
+                                 "to the config file. See README, 'Download your own LinkedIn data'.")
+        return cfg.portability_tokens_file
     if cfg.community_tokens_file is None:
         raise PublisherError("The community app is not configured. Add a [community] section "
                              "to the config file. See README, 'Community Management API'.")
@@ -174,7 +180,7 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
     """Browser login. Returns the author URN and writes the token file of the chosen app."""
     creds = load_credentials(cfg, app)
     client_id, client_secret = client_pair(creds, app)
-    scopes = SCOPES if app == "main" else cfg.community_scopes
+    scopes = {"main": SCOPES, "community": cfg.community_scopes, "portability": cfg.portability_scopes}[app]
     tokens_path(cfg, app)
     redirect_uri = f"http://localhost:{cfg.redirect_port}/callback"
     state = secrets.token_urlsafe(16)
@@ -230,6 +236,17 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
         raise PublisherError(f"Token exchange failed ({resp.status_code}): {resp.text}")
     payload = resp.json()
 
+    if app == "portability":
+        # The portability scope reads the member's own data and nothing else: there is no profile call
+        # to ask who signed in, and the token is only ever used for that member's own data.
+        author = ""
+    else:
+        author = _identify(cfg, app, payload, log)
+    _save_login(cfg, app, payload, scopes, author, log)
+    return author
+
+
+def _identify(cfg: Config, app: str, payload: dict[str, Any], log: Log) -> str:
     community = app == "community"
     who = requests.get(ME_URL if community else USERINFO_URL,
                        headers={"Authorization": f"Bearer {payload['access_token']}"}, timeout=30)
@@ -248,7 +265,10 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
         if not member_id:
             raise PublisherError("No member id in the userinfo response.")
         author = f"urn:li:person:{member_id}"
+    return author
 
+
+def _save_login(cfg: Config, app: str, payload: dict[str, Any], scopes: str, author: str, log: Log) -> None:
     now = dt.datetime.now()
     write_tokens(cfg, {
         "access_token": payload["access_token"],
@@ -260,12 +280,11 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
         "scope": payload.get("scope") or scopes,     # what posting as a page is checked against
         "obtained_at": now.isoformat(),
     }, app)
-    log(f"Tokens saved to {tokens_path(cfg, app)}. Author: {author}")
+    log(f"Tokens saved to {tokens_path(cfg, app)}." + (f" Author: {author}" if author else ""))
     if not payload.get("refresh_token"):
         days = payload.get("expires_in", 0) // 86400
         log(f"No refresh token was issued. The access token lasts about {days} days. "
             f"After that, run '{auth_command(app)}' again.")
-    return author
 
 
 def ensure_access_token(cfg: Config, creds: dict[str, str], tokens: dict[str, Any],
