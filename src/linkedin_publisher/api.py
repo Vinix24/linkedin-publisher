@@ -117,16 +117,39 @@ def api_version(cfg: Config, creds: dict[str, str]) -> str:
     return creds.get("LINKEDIN_API_VERSION") or cfg.api_version
 
 
+def oauth_failure(what: str, status: int, app: str) -> PublisherError:
+    """An OAuth step that failed. The message is fixed: the category, the HTTP status and what to do.
+    Nothing the server or the browser sent back is shown, because it can repeat a token or a secret."""
+    return PublisherError(f"{what} failed (HTTP {status}). Run '{auth_command(app)}' again. "
+                          "The answer of LinkedIn is not shown.")
+
+
+def check_token_app(tokens: dict[str, Any], app: str, where: str = "this token") -> None:
+    """A saved token names the app it belongs to. A token of another app is refused, so it is never
+    sent to the endpoint of this one. A token saved before this was recorded has no name and passes."""
+    owner = tokens.get("app")
+    if owner is not None and owner != app:
+        raise PublisherError(f"{where} belongs to the {owner} app, not the {app} app. Nothing was sent. "
+                             f"Run '{auth_command(app)}'.")
+
+
 def read_tokens(cfg: Config, app: str = "main") -> dict[str, Any]:
     path = tokens_path(cfg, app)
     if not path.exists():
         raise PublisherError(f"No tokens yet. Run: {auth_command(app)}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    tokens = json.loads(path.read_text(encoding="utf-8"))
+    check_token_app(tokens, app, f"The token file {path}")
+    return tokens
 
 
 def write_tokens(cfg: Config, data: dict[str, Any], app: str = "main") -> None:
     path = tokens_path(cfg, app)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    if path.exists():
+        try:
+            check_token_app(json.loads(path.read_text(encoding="utf-8")), app, f"The token file {path}")
+        except ValueError:
+            pass
+    path.write_text(json.dumps({**data, "app": app}, indent=2), encoding="utf-8")
     path.chmod(0o600)
 
 
@@ -223,7 +246,8 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
     if result.get("state") != state:
         raise PublisherError("State did not match. Aborted.")
     if "error" in result:
-        raise PublisherError(f"LinkedIn said: {result['error']} {result.get('error_description', '')}")
+        raise PublisherError("LinkedIn did not complete the sign-in (the answer is not shown, it can hold "
+                             f"secrets). Run '{auth_command(app)}' again.")
     if not result.get("code"):
         raise PublisherError("No authorization code received.")
 
@@ -233,8 +257,8 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
         "client_id": client_id, "client_secret": client_secret,
     }, timeout=30)
     if resp.status_code != 200:
-        raise PublisherError(f"Token exchange failed ({resp.status_code}): {resp.text}")
-    payload = resp.json()
+        raise oauth_failure("The token exchange", resp.status_code, app)
+    payload = _token_payload(resp, app)
 
     if app == "portability":
         # The portability scope reads the member's own data and nothing else: there is no profile call
@@ -246,14 +270,27 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
     return author
 
 
+def _token_payload(resp: Any, app: str) -> dict[str, Any]:
+    """The JSON of a successful token answer, with an access token in it."""
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict) or not isinstance(payload.get("access_token"), str) \
+            or not payload["access_token"]:
+        raise PublisherError(f"LinkedIn answered without an access_token. Run '{auth_command(app)}' again.")
+    return payload
+
+
 def _identify(cfg: Config, app: str, payload: dict[str, Any], log: Log) -> str:
     community = app == "community"
     who = requests.get(ME_URL if community else USERINFO_URL,
                        headers={"Authorization": f"Bearer {payload['access_token']}"}, timeout=30)
     if who.status_code != 200:
-        raise PublisherError(f"{'/v2/me' if community else 'userinfo'} failed ({who.status_code}): "
-                             f"{who.text}. " + ("Does the community app have the r_basicprofile scope?"
-                             if community else "Is 'Sign In with LinkedIn using OpenID Connect' added to your app?"))
+        raise PublisherError(f"{'/v2/me' if community else 'userinfo'} failed (HTTP {who.status_code}). "
+                             + ("Does the community app have the r_basicprofile scope?" if community else
+                                "Is 'Sign In with LinkedIn using OpenID Connect' added to your app?")
+                             + " The answer of LinkedIn is not shown.")
     if community:
         me = who.json()
         author = parse_me(me)
@@ -290,6 +327,7 @@ def _save_login(cfg: Config, app: str, payload: dict[str, Any], scopes: str, aut
 def ensure_access_token(cfg: Config, creds: dict[str, str], tokens: dict[str, Any],
                         log: Log = print, app: str = "main") -> dict[str, Any]:
     """Refresh the access token when it expires within a day and a refresh token exists."""
+    check_token_app(tokens, app)
     expires = tokens.get("access_expires_at")
     if expires:
         try:
@@ -306,9 +344,8 @@ def ensure_access_token(cfg: Config, creds: dict[str, str], tokens: dict[str, An
         "client_id": client_id, "client_secret": client_secret,
     }, timeout=30)
     if resp.status_code != 200:
-        raise PublisherError(f"Refresh failed ({resp.status_code}): {resp.text}. "
-                             f"Run '{auth_command(app)}' again.")
-    payload = resp.json()
+        raise oauth_failure("Refresh", resp.status_code, app)
+    payload = _token_payload(resp, app)
     tokens["access_token"] = payload["access_token"]
     tokens["access_expires_at"] = (
         dt.datetime.now() + dt.timedelta(seconds=payload.get("expires_in", 0))).isoformat()

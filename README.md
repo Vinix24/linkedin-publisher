@@ -400,19 +400,32 @@ linkedin-publisher dma snapshot --domain INBOX --domain CONNECTIONS --out ~/link
 linkedin-publisher dma changelog --out ~/linkedin-data [--since EPOCH_MS]
 ```
 
-- **The allowlist.** A domain that `[portability].domains` does not name is refused before any
-  call. A snapshot can hold sensitive domains such as invoices, phone numbers, applications and
-  sign-in addresses. Name a domain only when you mean to download it.
+- **The allowlist.** It is for `dma snapshot` only. A domain that `[portability].domains` does not
+  name is refused before any call. `dma changelog` does not read the list: the change log is one
+  stream of events of every resource, whatever `domains` says, so it is fetched even when `domains`
+  is empty. A snapshot can hold sensitive domains such as invoices, phone numbers, applications and
+  sign-in addresses. Name a domain only when you mean to download it, and run `dma changelog` only
+  when you want every resource of the last 28 days.
 - **Output.** Every run gets a folder named by its start time. A snapshot writes one
   `<DOMAIN>.jsonl` per domain (one row per line) and a `manifest.json`: per domain the rows, the
   pages, why it stopped and, where the rows carry a date field, the oldest and newest date.
   `changelog` writes `changelog.jsonl` and a manifest with counts per resource and method.
 - **The `.partial` rule.** A run writes into `<run-id>.partial`. Only when every domain you asked for
-  was read to its last page (`end_of_pages`) is the folder renamed to `<run-id>`. Otherwise it stays
-  `.partial` and the command exits with code 3. Other stop reasons are `no_data_yet` (LinkedIn answered
-  404 "No data found": it has not processed that domain yet), `http_<code>`, `network_error`,
-  `paging_stuck` and `not_started`. A 429 stops the whole run at once and is not retried. Read only
-  folders without `.partial`.
+  was read to its end (`end_of_pages`) is the folder renamed to `<run-id>`. Otherwise it stays
+  `.partial` and the command exits with code 3. Read only folders without `.partial`.
+- **How a snapshot ends.** LinkedIn says that the paging information can be incomplete after offline
+  processing, and tells you to read until it answers 404 "No data found". The tool does that: it
+  follows the next link when there is one (its `start` is a page number, not an offset, and the link
+  must stay on the LinkedIn API host), asks for the next page number when there is none, and counts
+  the "No data found" answer after at least one page as the end. The same answer on the first page
+  means the domain is not prepared yet (`no_data_yet`).
+- **Other stop reasons.** `http_<code>` (a 404 without "No data found" is `http_404`, an error),
+  `network_error`, `unreadable_answer` (HTTP 200 without `elements`, or without `snapshotData` in an
+  element, or with an element of the wrong type: not the same as a valid empty page), `bad_next_link`,
+  `paging_stuck`, `page_limit` and `not_started`. A 429 stops the whole run at once and is not retried.
+- **Sign-in errors.** `auth` and `refresh` show a fixed message with the HTTP status and the command to
+  run again, never what LinkedIn sent back. Each token file names its app, and a token of another app is
+  refused. Two apps cannot share a token file: the configuration is refused.
 - **The change log goes back 28 days only.** Fetch it more often than that, with overlap, and
   de-duplicate on the event `id` when you merge runs. Within one run the tool already drops repeats.
 - **Default folder.** Without `--out` the folder is `dma-data/`, and `.gitignore` covers it. Keep

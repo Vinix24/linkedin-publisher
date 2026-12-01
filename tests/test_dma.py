@@ -60,14 +60,21 @@ class Standin:
         return f"http://127.0.0.1:{self.server.server_port}/rest"
 
 
-def pages(rows, size=2):
-    """A snapshot answer that hands out `rows` in pages of `size`, with paging.links like LinkedIn's."""
+NO_DATA = {"message": "No data found for this memberId"}
+
+
+def pages(rows, size=2, links="more"):
+    """A snapshot answer that hands out `rows` in pages of `size`. As in LinkedIn's documentation, `start` is
+    a page number: the next link of page 0 says start=1. After the last page LinkedIn answers 404 "No data
+    found". `links` is "more" (a next link while pages remain), "never" (offline processing left it out)."""
     def reply(query):
-        start = int(query["start"])
-        chunk = rows[start:start + size]
-        paging = {"start": start, "count": size, "total": len(rows), "links": []}
-        if start + size < len(rows):
-            paging["links"].append({"rel": "next", "href": "/rest/memberSnapshotData?start=999"})
+        page = int(query["start"])
+        chunk = rows[page * size:(page + 1) * size]
+        if not chunk:
+            return 404, NO_DATA
+        paging = {"start": page, "count": size, "total": len(rows), "links": []}
+        if links == "more" and (page + 1) * size < len(rows):
+            paging["links"].append({"rel": "next", "href": f"/rest/memberSnapshotData?q=criteria&start={page + 1}"})
         return 200, {"elements": [{"snapshotDomain": "X", "snapshotData": chunk}], "paging": paging}
     return reply
 
@@ -117,7 +124,7 @@ def test_a_complete_run_pages_through_and_is_renamed(portable, standin, capsys):
     assert manifest["complete"] is True and manifest["run_id"] == folder
     assert (inbox["rows"], inbox["pages"], inbox["stop"]) == (5, 3, "end_of_pages")
     assert inbox["oldest"] == "2024/11/02 08:00:00 UTC" and inbox["newest"] == "2026/06/09 12:00:00 UTC"
-    assert [r["query"]["start"] for r in standin.requests] == ["0", "2", "4"]
+    assert [r["query"]["start"] for r in standin.requests] == ["0", "1", "2", "3"]
     first = standin.requests[0]
     assert first["query"]["q"] == "criteria" and first["query"]["domain"] == "INBOX"
     assert first["headers"]["Linkedin-Version"] == "202312" and first["headers"]["X-Restli-Protocol-Version"] == "2.0.0"
@@ -169,7 +176,7 @@ def test_output_logs_and_manifest_carry_no_content(portable, standin, capsys):
 
 def test_a_next_link_that_does_not_advance_stops_with_a_reason(portable, standin):
     standin.script[(SNAP, "INBOX")] = lambda q: (200, {"elements": [], "paging": {
-        "start": 0, "count": 2, "links": [{"rel": "next", "href": "x"}]}})
+        "start": 0, "count": 2, "links": [{"rel": "next", "href": "/rest/memberSnapshotData?start=0"}]}})
     assert snapshot_run(portable, "INBOX") == 3
     (folder,) = run_folders(portable.out)
     assert json.loads((portable.out / folder / "manifest.json").read_text())["domains"]["INBOX"]["stop"] == "paging_stuck"
@@ -340,3 +347,280 @@ def test_the_default_output_folder_is_ignored_by_git():
     ignored = subprocess.run(["git", "check-ignore", "-q", f"{dma.DEFAULT_OUT}/20260101T000000Z/INBOX.jsonl"],
                              cwd=root).returncode
     assert ignored == 0
+
+
+# ------------------------------------------------------------------ review findings of 0.11.0
+
+def manifest_of(out, folder):
+    return json.loads((out / folder / "manifest.json").read_text())
+
+
+def read_rows(out, folder, domain="INBOX"):
+    return [json.loads(line) for line in (out / folder / f"{domain}.jsonl").read_text().splitlines()]
+
+
+# B1: start in a snapshot next link is a page number
+
+def test_b1_eleven_pages_of_ten_are_all_read(portable, standin):
+    rows = [{"row": n} for n in range(110)]
+    standin.script[(SNAP, "INBOX")] = pages(rows, size=10)
+    assert snapshot_run(portable, "INBOX") == 0
+    (folder,) = run_folders(portable.out)
+    assert read_rows(portable.out, folder) == rows
+    assert [r["query"]["start"] for r in standin.requests] == [str(n) for n in range(12)]
+    assert manifest_of(portable.out, folder)["domains"]["INBOX"]["pages"] == 11
+
+
+def test_b1_the_start_comes_from_the_next_link_not_from_a_sum(portable, standin):
+    def reply(query):
+        page = int(query["start"])
+        if page == 7:
+            return 404, NO_DATA
+        link = {"rel": "next", "href": "/rest/memberSnapshotData?q=criteria&domain=INBOX&start=" + str(page + 7)}
+        return 200, {"elements": [{"snapshotData": [{"p": page}]}],
+                     "paging": {"start": page, "count": 3, "links": [link]}}
+    standin.script[(SNAP, "INBOX")] = reply
+    assert snapshot_run(portable, "INBOX") == 0
+    assert [r["query"]["start"] for r in standin.requests] == ["0", "7"]
+
+
+@pytest.mark.parametrize("href", ["https://evil.example/rest/memberSnapshotData?start=1",
+                                  "//evil.example/rest/memberSnapshotData?start=1",
+                                  "/rest/memberSnapshotData?start=abc", "/rest/memberSnapshotData?start=-1",
+                                  "/rest/memberSnapshotData", "x"])
+def test_b1_a_next_link_off_the_api_host_or_without_a_page_number_is_not_followed(portable, standin, href):
+    standin.script[(SNAP, "INBOX")] = lambda q: (200, {"elements": [{"snapshotData": [{"a": 1}]}], "paging": {
+        "start": 0, "count": 1, "links": [{"rel": "next", "href": href}]}})
+    assert snapshot_run(portable, "INBOX") == 3
+    (folder,) = run_folders(portable.out)
+    assert folder.endswith(".partial")
+    assert manifest_of(portable.out, folder)["domains"]["INBOX"]["stop"] == "bad_next_link"
+    assert len(standin.requests) == 1
+
+
+# B2: the stop condition of a snapshot
+
+def test_b2_a_404_no_data_after_read_pages_is_the_end_and_complete(portable, standin):
+    rows = [{"row": n} for n in range(3)]
+    standin.script[(SNAP, "INBOX")] = pages(rows, size=3, links="never")
+    assert snapshot_run(portable, "INBOX") == 0
+    (folder,) = run_folders(portable.out)
+    assert not folder.endswith(".partial")
+    inbox = manifest_of(portable.out, folder)["domains"]["INBOX"]
+    assert (inbox["rows"], inbox["pages"], inbox["stop"]) == (3, 1, "end_of_pages")
+    assert [r["query"]["start"] for r in standin.requests] == ["0", "1"]
+
+
+def test_b2_a_missing_next_link_does_not_end_the_read_before_the_no_data_answer(portable, standin):
+    rows = [{"row": n} for n in range(5)]
+    standin.script[(SNAP, "INBOX")] = pages(rows, size=2, links="never")
+    assert snapshot_run(portable, "INBOX") == 0
+    (folder,) = run_folders(portable.out)
+    assert read_rows(portable.out, folder) == rows
+    assert [r["query"]["start"] for r in standin.requests] == ["0", "1", "2", "3"]
+
+
+def test_b2_a_404_on_the_first_page_is_a_domain_not_prepared_yet(portable, standin):
+    standin.script[(SNAP, "INBOX")] = lambda q: (404, NO_DATA)
+    assert snapshot_run(portable, "INBOX") == 3
+    (folder,) = run_folders(portable.out)
+    assert folder.endswith(".partial")
+    assert manifest_of(portable.out, folder)["domains"]["INBOX"]["stop"] == "no_data_yet"
+
+
+def test_b2_any_other_404_after_read_pages_is_an_error(portable, standin):
+    good = pages([{"row": n} for n in range(4)], size=2)
+
+    def reply(query):
+        return good(query) if query["start"] == "0" else (404, {"message": "Resource not found"})
+    standin.script[(SNAP, "INBOX")] = reply
+    assert snapshot_run(portable, "INBOX") == 3
+    (folder,) = run_folders(portable.out)
+    assert folder.endswith(".partial")
+    assert manifest_of(portable.out, folder)["domains"]["INBOX"]["stop"] == "http_404"
+
+
+# B5: a readable page has its containers, and every element has its type
+
+BROKEN = [{}, {"elements": None}, {"elements": {}}, {"elements": ["text"]}, {"elements": [{}]},
+          {"elements": [{"snapshotData": None}]}, {"elements": [{"snapshotData": {"a": 1}}]},
+          {"elements": [{"snapshotData": ["text"]}]}, []]
+
+
+@pytest.mark.parametrize("body", BROKEN, ids=range(len(BROKEN)))
+def test_b5_an_unreadable_snapshot_page_stays_partial(portable, standin, body):
+    standin.script[(SNAP, "INBOX")] = lambda q: (200, body)
+    assert snapshot_run(portable, "INBOX") == 3
+    (folder,) = run_folders(portable.out)
+    assert folder.endswith(".partial")
+    manifest = manifest_of(portable.out, folder)
+    assert manifest["complete"] is False and manifest["domains"]["INBOX"]["stop"] == "unreadable_answer"
+
+
+@pytest.mark.parametrize("body", [{}, {"elements": None}, {"elements": ["text"]}, {"elements": [1]}, []],
+                         ids=range(5))
+def test_b5_an_unreadable_changelog_page_stays_partial(portable, standin, body):
+    standin.script[(LOG, None)] = lambda q: (200, body)
+    assert portable.run("dma", "changelog", "--out", str(portable.out)) == 3
+    (folder,) = run_folders(portable.out)
+    assert folder.endswith(".partial")
+    assert manifest_of(portable.out, folder)["changelog"]["stop"] == "unreadable_answer"
+
+
+def test_b5_a_valid_empty_page_is_not_an_error(portable, standin):
+    standin.script[(SNAP, "INBOX")] = lambda q: (200, {"elements": [], "paging": {"start": 0, "count": 10, "links": []}})
+    assert snapshot_run(portable, "INBOX") == 0
+    (folder,) = run_folders(portable.out)
+    assert not folder.endswith(".partial") and manifest_of(portable.out, folder)["domains"]["INBOX"]["rows"] == 0
+    standin.script[(LOG, None)] = lambda q: (200, {"elements": [], "paging": {"start": 0, "count": 50, "links": []}})
+    assert portable.run("dma", "changelog", "--out", str(portable.out)) == 0
+
+
+def test_b5_an_unreadable_page_writes_nothing_from_that_page(portable, standin):
+    standin.script[(SNAP, "INBOX")] = lambda q: (200, {"elements": [{"snapshotData": [{"a": 1}, "text"]}]})
+    assert snapshot_run(portable, "INBOX") == 3
+    (folder,) = run_folders(portable.out)
+    assert (portable.out / folder / "INBOX.jsonl").read_text() == ""
+
+
+# B3: an OAuth error never shows what the server sent back
+
+CANARY = "canary-token-value-9f3a"
+OAUTH_ERROR = {"error": "invalid_grant", "error_description": f"refresh token {CANARY} is expired"}
+ALL_ENV = (ENV + "LINKEDIN_CLIENT_ID=m\nLINKEDIN_CLIENT_SECRET=m\n"
+           "LINKEDIN_COMMUNITY_CLIENT_ID=c\nLINKEDIN_COMMUNITY_CLIENT_SECRET=c\n")
+EXPIRED = {"access_token": "old", "access_expires_at": "2000-01-01T00:00:00", "refresh_token": CANARY}
+
+
+@pytest.fixture
+def three_apps(tmp_path):
+    s = Setup(tmp_path, extra_toml=CONFIG + "\n[community]\n", hook=False)
+    s.cfg.env_file.write_text(ALL_ENV)
+    return s
+
+
+def tokens_file_of(cfg, app):
+    return {"main": cfg.tokens_file, "community": cfg.community_tokens_file,
+            "portability": cfg.portability_tokens_file}[app]
+
+
+@pytest.mark.parametrize("app", ["main", "community", "portability"])
+def test_b3_a_refresh_failure_shows_a_fixed_message_only(three_apps, monkeypatch, capsys, app):
+    s = three_apps
+    tokens_file_of(s.cfg, app).write_text(json.dumps({**EXPIRED, "app": app}))
+    monkeypatch.setattr(api.requests, "post", lambda url, data=None, **_: Reply(400, OAUTH_ERROR))
+    assert s.run("refresh", "--app", app) == 1
+    shown = capsys.readouterr()
+    assert CANARY not in shown.out + shown.err and "expired" not in shown.out + shown.err
+    assert "HTTP 400" in shown.err and api.auth_command(app) in shown.err
+    assert CANARY not in (s.cfg.log_file.read_text() if s.cfg.log_file.exists() else "")
+
+
+def test_b3_the_automatic_refresh_of_a_download_shows_a_fixed_message_only(portable, standin, monkeypatch, capsys):
+    portable.cfg.portability_tokens_file.write_text(json.dumps({**EXPIRED, "app": "portability"}))
+    monkeypatch.setattr(api.requests, "post", lambda url, data=None, **_: Reply(401, OAUTH_ERROR))
+    assert portable.run("dma", "changelog", "--out", str(portable.out)) == 1
+    shown = capsys.readouterr()
+    assert CANARY not in shown.out + shown.err
+    assert "HTTP 401" in shown.err and "auth --app portability" in shown.err
+    assert standin.requests == []
+
+
+@pytest.mark.parametrize("app", ["main", "community", "portability"])
+def test_b3_a_failed_token_exchange_shows_a_fixed_message_only(three_apps, monkeypatch, capsys, app):
+    def open_url(url):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        threading.Thread(target=lambda: urllib.request.urlopen(
+            f"{query['redirect_uri'][0]}?code=abc&state={query['state'][0]}"), daemon=True).start()
+
+    monkeypatch.setattr(api.webbrowser, "open", open_url)
+    monkeypatch.setattr(api.requests, "post", lambda url, data=None, **_: Reply(400, OAUTH_ERROR))
+    assert three_apps.run("auth", "--app", app) == 1
+    shown = capsys.readouterr()
+    assert CANARY not in shown.out + shown.err
+    assert "HTTP 400" in shown.err and api.auth_command(app) in shown.err
+
+
+def test_b3_an_error_in_the_sign_in_callback_shows_a_fixed_message_only(three_apps, monkeypatch, capsys):
+    def open_url(url):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        threading.Thread(target=lambda: urllib.request.urlopen(
+            f"{query['redirect_uri'][0]}?error=access_denied&state={query['state'][0]}"
+            f"&error_description={CANARY}"), daemon=True).start()
+
+    monkeypatch.setattr(api.webbrowser, "open", open_url)
+    assert three_apps.run("auth", "--app", "portability") == 1
+    shown = capsys.readouterr()
+    assert CANARY not in shown.out + shown.err and "auth --app portability" in shown.err
+
+
+@pytest.mark.parametrize("app", ["main", "community"])
+def test_b3_a_failed_identity_lookup_shows_a_fixed_message_only(three_apps, monkeypatch, capsys, app):
+    def open_url(url):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        threading.Thread(target=lambda: urllib.request.urlopen(
+            f"{query['redirect_uri'][0]}?code=abc&state={query['state'][0]}"), daemon=True).start()
+
+    monkeypatch.setattr(api.webbrowser, "open", open_url)
+    monkeypatch.setattr(api.requests, "post", lambda url, data=None, **_: Reply(200, {"access_token": "tok"}))
+    monkeypatch.setattr(api.requests, "get", lambda *a, **k: Reply(401, OAUTH_ERROR))
+    assert three_apps.run("auth", "--app", app) == 1
+    shown = capsys.readouterr()
+    assert CANARY not in shown.out + shown.err and "HTTP 401" in shown.err
+
+
+# B4: two apps never share a token file, and a token knows its app
+
+@pytest.mark.parametrize("a,b", [("paths", "portability"), ("paths", "community"), ("community", "portability")])
+def test_b4_the_same_token_file_for_two_apps_is_refused(tmp_path, a, b):
+    tables = "".join(f'[{t}]\ntokens_file = "shared.json"\n' if t in (a, b) else f"[{t}]\n"
+                     for t in ("paths", "community", "portability"))
+    (tmp_path / "publisher.toml").write_text(tables, encoding="utf-8")
+    with pytest.raises(ConfigError, match="same token file"):
+        load_config(str(tmp_path / "publisher.toml"))
+
+
+def test_b4_the_same_file_by_another_path_is_refused_too(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "publisher.toml").write_text(
+        '[paths]\ntokens_file = "shared.json"\n[portability]\ndomains = ["INBOX"]\n'
+        'tokens_file = "sub/../shared.json"\n', encoding="utf-8")
+    with pytest.raises(ConfigError, match="same token file"):
+        load_config(str(tmp_path / "publisher.toml"))
+
+
+def test_b4_a_token_is_saved_with_its_app_and_refused_by_another(tmp_path):
+    s = Setup(tmp_path, extra_toml=CONFIG + "\n[community]\n", hook=False)
+    api.write_tokens(s.cfg, dict(TOKENS), "portability")
+    assert json.loads(s.cfg.portability_tokens_file.read_text())["app"] == "portability"
+    s.cfg.tokens_file.write_text(json.dumps({"access_token": "m", "app": "portability"}))
+    with pytest.raises(api.PublisherError, match="portability app"):
+        api.read_tokens(s.cfg)
+    with pytest.raises(api.PublisherError, match="main app"):
+        api.ensure_access_token(s.cfg, {}, {"access_token": "x", "app": "main",
+                                            "access_expires_at": "2999-01-01T00:00:00"}, print, "portability")
+    with pytest.raises(api.PublisherError, match="portability app"):
+        api.write_tokens(s.cfg, {"access_token": "m"}, "main")
+    assert json.loads(s.cfg.tokens_file.read_text())["access_token"] == "m"
+
+
+def test_b4_a_token_of_another_app_never_reaches_the_download_endpoint(portable, standin, capsys):
+    portable.cfg.portability_tokens_file.write_text(
+        json.dumps({**TOKENS, "access_token": "publishing-token", "app": "main"}))
+    assert snapshot_run(portable, "INBOX") == 1
+    assert standin.requests == []
+    assert "publishing-token" not in capsys.readouterr().err
+
+
+# A1: the allowlist is for the snapshot only, and the documents say so
+
+def test_a1_the_changelog_ignores_the_allowlist_and_the_readme_and_help_say_so(portable, standin, capsys):
+    standin.script[(LOG, None)] = lambda q: (200, {"elements": events(2), "paging": {"start": 0, "count": 50, "links": []}})
+    (portable.cfg.root / "publisher.toml").write_text(
+        (portable.cfg.root / "publisher.toml").read_text().replace('domains = ["INBOX", "CONNECTIONS"]', "domains = []"))
+    assert portable.run("dma", "changelog", "--out", str(portable.out)) == 0
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "It is for `dma snapshot` only" in readme
+    with pytest.raises(SystemExit):
+        cli.main(["dma", "--help"])
+    assert "domains does not apply" in " ".join(capsys.readouterr().out.split())
