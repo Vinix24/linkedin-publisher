@@ -26,6 +26,21 @@ WAIT_SECONDS = 300.0
 POLL_SECONDS = 0.1
 
 
+class Budget:
+    """The time one run may spend waiting for the lock, shared by every acquisition in that run. The clock
+    starts at the first wait, so work done before the lock does not eat into it, and a free lock is always
+    taken at once, however much of the budget is gone."""
+
+    def __init__(self, seconds: float | None = None):
+        self.seconds = WAIT_SECONDS if seconds is None else seconds
+        self.deadline: float | None = None
+
+    def left(self) -> float:
+        if self.deadline is None:
+            self.deadline = time.monotonic() + self.seconds
+        return self.deadline - time.monotonic()
+
+
 class LockBusy(Exception):
     """Another run held the write lock for the whole wait."""
 
@@ -35,26 +50,27 @@ class LockBusy(Exception):
 
 
 @contextlib.contextmanager
-def write_lock(path: Path, wait: float | None = None) -> Iterator[None]:
+def write_lock(path: Path, wait: float | None = None, budget: Budget | None = None) -> Iterator[None]:
     """Hold the exclusive write lock on ``path`` for the length of the block.
 
-    ``wait`` is how long to keep trying, in seconds (default ``WAIT_SECONDS``). Raises ``LockBusy`` when
-    the time is up. The lock is released when the block ends and by the system when the process dies."""
-    seconds = WAIT_SECONDS if wait is None else wait
+    ``wait`` is how long to keep trying, in seconds (default ``WAIT_SECONDS``). A run that takes the lock
+    more than once passes one ``budget`` instead, so the waits together stay within it. Raises ``LockBusy``
+    when the time is up. The lock is released when the block ends and by the system when the process dies."""
+    budget = budget or Budget(wait)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     held = False
     try:
         if fcntl is not None:
-            deadline = time.monotonic() + seconds
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise LockBusy(seconds) from None
-                    time.sleep(min(POLL_SECONDS, max(deadline - time.monotonic(), 0.001)))
+                    left = budget.left()
+                    if left <= 0:
+                        raise LockBusy(budget.seconds) from None
+                    time.sleep(min(POLL_SECONDS, max(left, 0.001)))
         held = True
         _write_pid(fd)
         yield

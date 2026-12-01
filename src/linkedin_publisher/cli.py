@@ -577,15 +577,19 @@ def take_claim(cfg: Config, key: str, path: Path, retry: bool, log) -> bool:
 
 
 @contextlib.contextmanager
-def write_lock_or_stop(cfg: Config, log) -> Iterator[bool]:
+def write_lock_or_stop(cfg: Config, log, budget: writelock.Budget) -> Iterator[bool]:
     """The write lock for a run that sends something. Yields False, after a log line, when another run
-    held it for the whole wait: the caller stops and has sent nothing."""
+    held it for the whole budget: the caller stops and has sent nothing."""
     try:
-        with writelock.write_lock(cfg.lock_file):
+        with writelock.write_lock(cfg.lock_file, budget=budget):
             yield True
     except writelock.LockBusy as exc:
-        log(f"Another run holds the write lock ({int(exc.seconds)} s of waiting). Nothing was sent. Stopping.")
+        log_busy(log, exc)
         yield False
+
+
+def log_busy(log, exc: writelock.LockBusy) -> None:
+    log(f"Another run holds the write lock ({int(exc.seconds)} s of waiting). Nothing was sent. Stopping.")
 
 
 REQUIRE_APPROVAL_TITLE = "LinkedIn publish stopped: approval is not required"
@@ -609,10 +613,11 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
         alert(cfg, REQUIRE_APPROVAL_TITLE, REQUIRE_APPROVAL_MESSAGE)
         raise api.PublisherError(REQUIRE_APPROVAL_MESSAGE)
     log = make_log(cfg)
+    budget = writelock.Budget()      # one wait for the whole run, however many times it takes the lock
     if only is not None:
         refuse_comment_file(only)
     if comment_retry:
-        with write_lock_or_stop(cfg, log) as held:
+        with write_lock_or_stop(cfg, log, budget) as held:
             if not held:
                 return 1
             return 0 if firstcomment.retry(cfg, only, log, alert) == firstcomment.PLACED else 1
@@ -623,7 +628,11 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
         warn_token_once_a_day(cfg, now, log)
     if scheduled and mode == "post":
         # Before the post step: a comment that is due is placed even when nothing else is due or the post fails.
-        firstcomment.sweep(cfg, now, log, alert)
+        try:
+            firstcomment.sweep(cfg, now, log, alert, budget)
+        except writelock.LockBusy as exc:
+            log_busy(log, exc)      # the whole run stops: no post, no further comments; the comment stays scheduled
+            return 1
 
     if only is not None:
         if mode == "notify":
@@ -708,7 +717,7 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
 
     # Only one run writes to LinkedIn at a time. The lock comes before the claim and before the token
     # refresh: a run that has to wait has done nothing yet.
-    with write_lock_or_stop(cfg, log) as held:
+    with write_lock_or_stop(cfg, log, budget) as held:
         if not held:
             return 1
         # The receipts read earlier are a check, and two runs can pass them together. The claim is the

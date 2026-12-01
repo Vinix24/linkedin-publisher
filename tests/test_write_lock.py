@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -298,3 +299,88 @@ def test_a_lost_claim_still_leaves_the_lock_free(setup, monkeypatch):
     monkeypatch.setattr(claims, "take", lambda *_a: False)
     assert setup.run("publish", "--post", "--file", str(path)) == 1
     assert not is_held(setup.cfg.lock_file)
+
+
+# ------------------------------------------------------------------ one wait for the whole scheduled run
+
+def busy_lines(setup) -> list[str]:
+    return [line for line in setup.cfg.log_file.read_text().splitlines() if "write lock" in line]
+
+
+def due_now_post(setup, name="b.md", body="A second post."):
+    now = dt.datetime.now()
+    return setup.post(name, meta={"slot": now.date().isoformat(), "slot_time": now.strftime("%H:%M")}, body=body)
+
+
+@pytest.fixture
+def scheduled(tmp_path, monkeypatch):
+    """A post that is live with a first comment due in 30 minutes, a real process that holds the lock for
+    good, and a wait of half a second. `sent` and `sends` count what would have reached LinkedIn."""
+    setup = make(tmp_path, monkeypatch)
+    scheduled_post(setup)
+    monkeypatch.setattr(writelock, "WAIT_SECONDS", 0.5)
+    log = tmp_path / "holder.log"
+    proc = worker(setup.cfg.lock_file, log, "holder", -1, 5)
+    wait_for(lambda: lines(log) == ["holder in"])
+    setup.proc, setup.sent_before, setup.sends_before = proc, len(setup.sent), len(setup.sends)
+    yield setup
+    proc.kill()
+    proc.wait()
+
+
+def test_a_scheduled_comment_and_a_held_lock_stop_the_run_with_exit_1(scheduled):
+    started = time.monotonic()
+    assert tick(scheduled, 31) == 1
+    assert time.monotonic() - started < 1.5
+    assert len(busy_lines(scheduled)) == 1
+    assert len(scheduled.sent) == scheduled.sent_before and len(scheduled.sends) == scheduled.sends_before
+    assert firstcomment.scheduled(scheduled.cfg)                  # the comment stays scheduled
+
+
+def test_a_due_comment_and_a_due_post_wait_once_not_twice(scheduled):
+    due_now_post(scheduled)
+    started = time.monotonic()
+    assert tick(scheduled, 31) == 1
+    waited = time.monotonic() - started
+    assert 0.5 <= waited < 0.9                                    # one budget of 0.5 s, not two
+    assert len(busy_lines(scheduled)) == 1
+    assert len(scheduled.sent) == scheduled.sent_before and len(scheduled.sends) == scheduled.sends_before
+    assert firstcomment.scheduled(scheduled.cfg) and (scheduled.cfg.queue_dir / "b.md").exists()
+
+
+def test_a_lock_that_frees_after_the_sweep_gave_up_does_not_let_the_run_post(scheduled):
+    due_now_post(scheduled)
+
+    def free_the_lock_when_the_sweep_has_given_up():
+        wait_for(lambda: scheduled.cfg.log_file.exists() and busy_lines(scheduled))
+        scheduled.proc.kill()
+
+    thread = threading.Thread(target=free_the_lock_when_the_sweep_has_given_up)
+    thread.start()
+    try:
+        assert tick(scheduled, 31) == 1
+    finally:
+        thread.join(10)
+    scheduled.proc.wait(10)
+    assert len(scheduled.sends) == scheduled.sends_before and len(scheduled.sent) == scheduled.sent_before
+    assert (scheduled.cfg.queue_dir / "b.md").exists()
+    assert firstcomment.scheduled(scheduled.cfg)
+
+
+def test_one_budget_is_shared_by_every_acquisition_of_a_run(lock, monkeypatch):
+    monkeypatch.setattr(writelock, "WAIT_SECONDS", 0.4)
+    budget = writelock.Budget()
+    holder = subprocess.Popen([sys.executable, str(WORKER), str(lock), str(lock.with_name("h.log")), "h", "-1", "5"])
+    try:
+        wait_for(lambda: lock.with_name("h.log").exists())
+        started = time.monotonic()
+        for _ in range(3):
+            with pytest.raises(writelock.LockBusy):
+                with writelock.write_lock(lock, budget=budget):
+                    pass
+        assert 0.4 <= time.monotonic() - started < 0.8
+    finally:
+        holder.kill()
+        holder.wait()
+    with writelock.write_lock(lock, budget=budget):          # a free lock is taken whatever is left of the budget
+        pass

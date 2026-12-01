@@ -659,9 +659,11 @@ folder (`.publisher.lock`, or `lock_file` under `[paths]`).
   comment after a post, `publish --comment-retry`, and `comment` (also `--retry-unclear`). A dry run,
   `--notify`, `--verify` and the commands that only read do not take it.
 - It is taken before the claim and before the token refresh. A run that has to wait has done nothing.
-- A run that does not get it tries again for up to 300 seconds. After that `publish` logs a line and exits
-  with 1, and `comment` prints `{"status": "busy", ...}` and exits with 6. Neither has called LinkedIn.
-  A due first comment that a scheduled run cannot place in time stays scheduled for the next run.
+- A run that does not get it tries again, within one budget of 300 seconds for the whole run (a scheduled
+  `publish --post` that takes the lock for a due comment and then for the post does not wait twice). After
+  that `publish` logs one line and exits with 1, and `comment` prints `{"status": "busy", ...}` and exits
+  with 6. Neither has called LinkedIn. When the wait runs out while a due first comment is being placed, the
+  whole run stops: no post and no further comments follow, and the comment stays scheduled for the next run.
 - The system drops the lock when its holder ends, also when it is killed, so there is no stale lock to wait
   out and no age limit. The file is never removed, and holds the pid of the current holder, for a person who
   wonders who it is. It decides nothing.

@@ -192,13 +192,18 @@ def scheduled(cfg: Config) -> list[Scheduled]:
     return found
 
 
-def sweep(cfg: Config, now: dt.datetime, log, alert: Alert) -> int:
+def sweep(cfg: Config, now: dt.datetime, log, alert: Alert, budget: writelock.Budget | None = None) -> int:
     """Place every scheduled comment whose time has come. Returns how many were placed.
 
     Two runs can pass the checks above together, so the claim decides: exactly one gets it. It stays
     after a placed or unclear comment and is removed after a failure where nothing was sent. One
-    comment that cannot be handled never stops the others."""
+    comment that cannot be handled never stops the others.
+
+    The write lock is taken per comment, within one ``budget``. When another run holds it for the whole
+    budget, ``writelock.LockBusy`` is not caught here: the run that called this stops, and the comment
+    stays scheduled."""
     moment, placed = _aware(now), 0
+    budget = budget or writelock.Budget()
     for item in scheduled(cfg):
         name = item.path.name
         try:
@@ -208,26 +213,20 @@ def sweep(cfg: Config, now: dt.datetime, log, alert: Alert) -> int:
             if item.due > moment:
                 continue
             ckey = claim_key(item.key)
-            # The write lock comes before the claim. When another run holds it for the whole wait, the comment
-            # stays scheduled and the next scheduled run tries again; the rest would meet the same lock.
-            try:
-                with writelock.write_lock(cfg.lock_file):
-                    if not claims.take(cfg, ckey, f"{name}#comment"):
-                        _report_held_claim(cfg, item, ckey, moment, log, alert)
-                        continue
-                    urn = queue.placed_urn(cfg, item.key)
-                    if not urn:
-                        result = _failed(cfg, item.post, item.path, log, alert,
-                                         "no receipt shows the post was placed, so there is nothing to comment on")
-                    else:
-                        result = place(cfg, item.post, urn, item.path, log, alert)
-                    if result == FAILED:
-                        claims.release(cfg, ckey)       # nothing went out
-                    placed += result == PLACED
-            except writelock.LockBusy as exc:
-                log(f"Another run holds the write lock ({int(exc.seconds)} s of waiting). The comment of {name} "
-                    "stays scheduled.")
-                break
+            # The write lock comes before the claim.
+            with writelock.write_lock(cfg.lock_file, budget=budget):
+                if not claims.take(cfg, ckey, f"{name}#comment"):
+                    _report_held_claim(cfg, item, ckey, moment, log, alert)
+                    continue
+                urn = queue.placed_urn(cfg, item.key)
+                if not urn:
+                    result = _failed(cfg, item.post, item.path, log, alert,
+                                     "no receipt shows the post was placed, so there is nothing to comment on")
+                else:
+                    result = place(cfg, item.post, urn, item.path, log, alert)
+                if result == FAILED:
+                    claims.release(cfg, ckey)       # nothing went out
+                placed += result == PLACED
         except (PublisherError, OSError) as exc:
             log(f"First comment of {name} could not be handled: {exc}")
     return placed
