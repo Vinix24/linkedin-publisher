@@ -124,10 +124,16 @@ def oauth_failure(what: str, status: int, app: str) -> PublisherError:
                           "The answer of LinkedIn is not shown.")
 
 
-def check_token_app(tokens: dict[str, Any], app: str, where: str = "this token") -> None:
+def check_token_app(tokens: dict[str, Any], app: str, where: str = "this token", use: bool = False) -> None:
     """A saved token names the app it belongs to. A token of another app is refused, so it is never
-    sent to the endpoint of this one. A token saved before this was recorded has no name and passes."""
+    sent to the endpoint of this one. ``use`` is for a token about to be sent or refreshed: the
+    portability app then accepts only a token that names it, because a token without a name could be a
+    publishing token copied there, and nothing in it proves otherwise. Main and community tokens saved
+    before the name was recorded still pass, as they never go to the portability endpoint."""
     owner = tokens.get("app")
+    if owner is None and use and app == "portability":
+        raise PublisherError(f"{where} does not say which app it belongs to, so it is not used for the "
+                             f"portability app. Nothing was sent. Run '{auth_command(app)}' to sign in again.")
     if owner is not None and owner != app:
         raise PublisherError(f"{where} belongs to the {owner} app, not the {app} app. Nothing was sent. "
                              f"Run '{auth_command(app)}'.")
@@ -138,7 +144,7 @@ def read_tokens(cfg: Config, app: str = "main") -> dict[str, Any]:
     if not path.exists():
         raise PublisherError(f"No tokens yet. Run: {auth_command(app)}")
     tokens = json.loads(path.read_text(encoding="utf-8"))
-    check_token_app(tokens, app, f"The token file {path}")
+    check_token_app(tokens, app, f"The token file {path}", use=True)
     return tokens
 
 
@@ -327,7 +333,7 @@ def _save_login(cfg: Config, app: str, payload: dict[str, Any], scopes: str, aut
 def ensure_access_token(cfg: Config, creds: dict[str, str], tokens: dict[str, Any],
                         log: Log = print, app: str = "main") -> dict[str, Any]:
     """Refresh the access token when it expires within a day and a refresh token exists."""
-    check_token_app(tokens, app)
+    check_token_app(tokens, app, use=True)
     expires = tokens.get("access_expires_at")
     if expires:
         try:
