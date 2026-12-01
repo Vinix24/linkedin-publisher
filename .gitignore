@@ -15,3 +15,7 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
+
+# Downloaded LinkedIn data (the default output folder of the dma commands). Never commit it.
+dma-data/
+.linkedin-portability-tokens.json
