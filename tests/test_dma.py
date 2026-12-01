@@ -61,6 +61,8 @@ class Standin:
 
 
 NO_DATA = {"message": "No data found for this memberId"}
+# The answer LinkedIn gave after the last INBOX page (measured 2026-12-01): the same end, a longer message.
+NO_DATA_DOMAIN = {"status": 404, "code": "", "message": "No data found for this domain and memberId."}
 
 
 def pages(rows, size=2, links="more"):
@@ -423,6 +425,25 @@ def test_b2_a_missing_next_link_does_not_end_the_read_before_the_no_data_answer(
 
 def test_b2_a_404_on_the_first_page_is_a_domain_not_prepared_yet(portable, standin):
     standin.script[(SNAP, "INBOX")] = lambda q: (404, NO_DATA)
+    assert snapshot_run(portable, "INBOX") == 3
+    (folder,) = run_folders(portable.out)
+    assert folder.endswith(".partial")
+    assert manifest_of(portable.out, folder)["domains"]["INBOX"]["stop"] == "no_data_yet"
+
+
+def test_b2_the_domain_specific_no_data_answer_after_read_pages_is_the_end_and_complete(portable, standin):
+    good = pages([{"row": n} for n in range(4)], size=2)
+    standin.script[(SNAP, "INBOX")] = lambda q: good(q) if int(q["start"]) < 2 else (404, NO_DATA_DOMAIN)
+    assert snapshot_run(portable, "INBOX") == 0
+    (folder,) = run_folders(portable.out)
+    assert not folder.endswith(".partial")
+    inbox = manifest_of(portable.out, folder)["domains"]["INBOX"]
+    assert (inbox["rows"], inbox["pages"], inbox["stop"]) == (4, 2, "end_of_pages")
+    assert manifest_of(portable.out, folder)["complete"] is True
+
+
+def test_b2_the_domain_specific_no_data_answer_on_the_first_page_is_not_prepared_yet(portable, standin):
+    standin.script[(SNAP, "INBOX")] = lambda q: (404, NO_DATA_DOMAIN)
     assert snapshot_run(portable, "INBOX") == 3
     (folder,) = run_folders(portable.out)
     assert folder.endswith(".partial")

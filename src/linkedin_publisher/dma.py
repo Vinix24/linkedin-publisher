@@ -122,12 +122,17 @@ def finish(out: Path, run_id: str, partial: Path, manifest: dict[str, Any], comp
     return final
 
 
-NO_DATA_MESSAGES = ("no data found", "no data found for this memberid")
+NO_DATA_MESSAGES = (
+    "no data found",
+    "no data found for this memberid",
+    "no data found for this domain and memberid",
+)
 
 
 def is_no_data_answer(resp: Any) -> bool:
-    """LinkedIn's terminal answer: a JSON object whose ``message`` is exactly "No data found for this
-    memberId". Other text in the body, or in other fields, does not count."""
+    """LinkedIn's terminal answer: a JSON object whose ``message`` is exactly one of NO_DATA_MESSAGES
+    ("No data found", "No data found for this memberId", "No data found for this domain and memberId").
+    Other text in the body, or in other fields, does not count."""
     try:
         body = resp.json()
     except ValueError:

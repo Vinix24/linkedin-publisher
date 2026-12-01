@@ -417,7 +417,9 @@ linkedin-publisher dma changelog --out ~/linkedin-data [--since EPOCH_MS]
   processing, and tells you to read until it answers 404 "No data found". The tool does that: it
   follows the next link when there is one (its `start` is a page number, not an offset, and the link
   must stay on the LinkedIn API host), asks for the next page number when there is none, and counts
-  the "No data found" answer after at least one page as the end. The same answer on the first page
+  the "No data found" answer after at least one page as the end. The message may be "No data found",
+  "No data found for this memberId" or "No data found for this domain and memberId" (the last is what
+  INBOX answers after its final page); the `message` field must match one of them exactly. The same answer on the first page
   means the domain is not prepared yet (`no_data_yet`).
 - **Other stop reasons.** `http_<code>` (a 404 without "No data found" is `http_404`, an error),
   `network_error`, `unreadable_answer` (HTTP 200 without `elements`, or without `snapshotData` in an
