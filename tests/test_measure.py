@@ -8,7 +8,7 @@ import time
 import pytest
 from conftest import Setup
 
-from linkedin_publisher import api, approval, claims, cli
+from linkedin_publisher import api, approval, claims, cli, writelock
 from linkedin_publisher import postqueue as queue
 from linkedin_publisher.config import ConfigError, load_config
 
@@ -517,7 +517,9 @@ def test_file_without_retry_sends_nothing_after_a_digits_only_edit(edited_by_han
     err = capsys.readouterr().err
     assert "a.md" in err and "claim" in err and "Check LinkedIn" in err and "--retry" in err
     assert len(setup.sends) == sent and setup.receipt_stages() == stages
-    assert path.exists() and not setup.cfg.lock_file.exists()
+    assert path.exists()
+    with writelock.write_lock(setup.cfg.lock_file, 0.5):      # the refused run gave the lock back
+        pass
 
 
 def test_file_with_retry_is_the_way_out_after_a_digits_only_edit(edited_by_hand):

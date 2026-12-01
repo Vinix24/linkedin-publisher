@@ -336,7 +336,7 @@ linkedin-publisher comment \
 - The digest and the target as given make the key of the receipts and the claim. The same post given
   as a share link and as an activity URN are two targets, so use one link form per comment.
 - Stdout gets one JSON line on every path, with `status` (`placed`, `found`, `not-found`, `dry-run`,
-  `refused`, `uncertain`, `unverifiable` or `error`), `comment_urn`, `target` and `digest`. Anything
+  `refused`, `uncertain`, `unverifiable`, `busy` or `error`), `comment_urn`, `target` and `digest`. Anything
   but a success adds `error`.
   Messages go to stderr. `comment_urn` is built on the activity of the post. For a post given as a
   ugcPost or a share it is the id LinkedIn returned.
@@ -353,8 +353,10 @@ linkedin-publisher comment \
 | 3 | unclear: the comment may be there. Look with `--verify` |
 | 4 | with `--verify`: not found |
 | 5 | unverifiable: with `--verify`, LinkedIn refused to list the comments |
+| 6 | busy: another run held the write lock for 300 s (see *One writer at a time*). Nothing was sent, no claim was taken, no token was refreshed. Run it again |
 
-A usage error exits 2 as well, without a JSON line, and sends nothing. After exit 1, treat a
+A usage error exits 2 as well, without a JSON line, and sends nothing. Exit 6 is new in 0.12.0: a caller
+that lists the codes needs to know it. After exit 1, treat a
 `comment-attempt` receipt as unclear.
 
 ## Download your own LinkedIn data (optional)
@@ -646,6 +648,26 @@ approved_by_field = "signed_off_by"
 approved_at_field = "signed_off_at"
 approved_key_field = "signed_off_key"
 ```
+
+## One writer at a time
+
+Two jobs can share one token: the one that posts and the one that comments. Only one of them may write to
+LinkedIn at any moment. Since 0.12.0 that is a real lock: an exclusive `flock` on the lock file in the status
+folder (`.publisher.lock`, or `lock_file` under `[paths]`).
+
+- It is taken by every run that writes: `publish --post` (a scheduled run, `--file`, `--retry`), the first
+  comment after a post, `publish --comment-retry`, and `comment` (also `--retry-unclear`). A dry run,
+  `--notify`, `--verify` and the commands that only read do not take it.
+- It is taken before the claim and before the token refresh. A run that has to wait has done nothing.
+- A run that does not get it tries again, within one budget of 300 seconds for the whole run (a scheduled
+  `publish --post` that takes the lock for a due comment and then for the post does not wait twice). After
+  that `publish` logs one line and exits with 1, and `comment` prints `{"status": "busy", ...}` and exits
+  with 6. Neither has called LinkedIn. When the wait runs out while a due first comment is being placed, the
+  whole run stops: no post and no further comments follow, and the comment stays scheduled for the next run.
+- The system drops the lock when its holder ends, also when it is killed, so there is no stale lock to wait
+  out and no age limit. The file is never removed, and holds the pid of the current holder, for a person who
+  wonders who it is. It decides nothing.
+- Windows has no `flock`: there the runs are not serialized. The claim per post and per comment still holds.
 
 ## One post, one claim
 
@@ -1046,6 +1068,7 @@ command = ["/Users/YOU/bin/tell-me"]   # default: none, the desktop notification
 | "an earlier attempt may have gone through" | LinkedIn's answer was unclear. Look at your profile. If the post is not there, run the `--retry` command the message shows. If it is there, move the file to `published/`. |
 | "a claim for this post exists" | Another run is sending it, or an earlier run ended without an outcome. Look at your profile. If the post is not there, run the `--retry` command the message shows. |
 | "claimed but no outcome" | A run took the post and never said how it ended. Same as above: look at LinkedIn first. |
+| "Another run holds the write lock" | `publish` waited 300 seconds for a run that was writing to LinkedIn and sent nothing (exit 1). `comment` answers `busy` with exit 6. Look at who is running (`cat .publisher.lock` shows the pid), then run it again. |
 | "needs approval" | Read the post, then run `linkedin-publisher approve --file <post> --by "Your Name"`. |
 | "approval belongs to a different version" | The text, alt text, title or media changed after the approval. Read it again and approve again. |
 | "check failed" | An address a post names did not answer 200, or lacks its required text. The post is not sent. The next run asks again within the 90 minutes. Fix the site or the `checks` lines. |
@@ -1070,7 +1093,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 ```
 
 The tests cover the parts that can go wrong without anyone noticing: frontmatter parsing,
-escaping, slots, receipts, claims (including separate processes that start at the same moment),
+escaping, slots, receipts, claims and the write lock (including separate processes that start at the same moment, and a holder that is killed),
 approvals, the measured number, the checks against a local web server, the precheck, moving files,
 the schedule files and the generated workflows. The calls to LinkedIn
 itself are not unit tested. `status --online` is the safe way to check them.

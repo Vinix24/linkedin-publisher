@@ -17,7 +17,7 @@ import pytest
 from conftest import WEDNESDAY_10, Setup
 
 import linkedin_publisher
-from linkedin_publisher import api, cli
+from linkedin_publisher import api, cli, writelock
 from linkedin_publisher import postqueue as queue
 
 WORKER = Path(__file__).parent / "claim_worker.py"
@@ -256,25 +256,24 @@ def test_a_crash_keeps_the_claim(setup, monkeypatch):
     assert claim_file(setup, key_of(setup)).is_file()
 
 
-def test_a_run_that_lost_the_claim_does_not_remove_the_lock_of_the_run_that_won(setup, monkeypatch):
+def test_a_run_that_lost_the_claim_gives_the_lock_back_and_leaves_the_file(setup, monkeypatch):
     from linkedin_publisher import claims
     setup.install_fake_linkedin(monkeypatch)
     path = setup.post()
-
-    def winner_puts_its_lock_down_first(_cfg, _key, _name):
-        setup.cfg.lock_file.touch()
-        return False
-
-    monkeypatch.setattr(claims, "take", winner_puts_its_lock_down_first)
+    monkeypatch.setattr(claims, "take", lambda _cfg, _key, _name: False)
     assert setup.run("publish", "--post", "--file", str(path)) == 1
     assert setup.cfg.lock_file.exists()
+    with writelock.write_lock(setup.cfg.lock_file, 0.5):     # nobody holds it
+        pass
 
 
-def test_the_lock_file_is_removed_after_a_run_that_won_the_claim(setup, monkeypatch):
+def test_the_lock_file_stays_after_a_run_that_won_the_claim_and_nobody_holds_it(setup, monkeypatch):
     setup.install_fake_linkedin(monkeypatch)
     path = setup.post()
     assert setup.run("publish", "--post", "--file", str(path)) == 0
-    assert not setup.cfg.lock_file.exists()
+    assert setup.cfg.lock_file.exists()
+    with writelock.write_lock(setup.cfg.lock_file, 0.5):
+        pass
 
 
 # ---------------------------------------------------------- an existing claim

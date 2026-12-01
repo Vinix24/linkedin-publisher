@@ -1,4 +1,5 @@
 """The comment command: the digest first, then the link, then one request. Nothing leaves this machine."""
+import contextlib
 import datetime as dt
 import json
 import os
@@ -264,6 +265,9 @@ def test_a_placed_receipt_that_cannot_be_written_still_refuses_a_rerun(lp, capsy
 
 
 def test_an_overlapping_run_is_kept_out_by_the_claim(lp, capsys, monkeypatch):
+    """The write lock keeps an overlapping run out first (test_write_lock.py). Lifted here, so the claim, which
+    still guards where flock does not exist, is tested by itself."""
+    monkeypatch.setattr(linkcomment.writelock, "write_lock", lambda *_a, **_k: contextlib.nullcontext())
     inner = []
 
     def place_comment(*_a, **_k):
@@ -396,10 +400,10 @@ def test_with_the_first_refusal_lifted_place_comment_and_place_reply_still_refus
 
 def test_the_exit_codes_are_the_ones_in_the_readme():
     assert linkcomment.EXIT_CODES == {"placed": 0, "found": 0, "dry-run": 0, "error": 1, "refused": 2, "uncertain": 3,
-                                      "not-found": 4, "unverifiable": 5}
+                                      "not-found": 4, "unverifiable": 5, "busy": 6}
     section = README.split("## Comment from a link\n", 1)[1].split("\n## ", 1)[0]
     rows = dict(re.findall(r"^\| ([0-9]) \| (.+) \|$", section, flags=re.MULTILINE))
     assert sorted(map(int, rows)) == sorted(set(linkcomment.EXIT_CODES.values()))
     assert "placed" in rows["0"] and "found" in rows["0"] and rows["2"].startswith("refused")
     assert rows["3"].startswith("unclear") and rows["4"].endswith("not found")
-    assert rows["1"].startswith("error") and rows["5"].startswith("unverifiable")
+    assert rows["1"].startswith("error") and rows["5"].startswith("unverifiable") and rows["6"].startswith("busy")
