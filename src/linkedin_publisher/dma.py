@@ -122,6 +122,20 @@ def finish(out: Path, run_id: str, partial: Path, manifest: dict[str, Any], comp
     return final
 
 
+NO_DATA_MESSAGES = ("no data found", "no data found for this memberid")
+
+
+def is_no_data_answer(resp: Any) -> bool:
+    """LinkedIn's terminal answer: a JSON object whose ``message`` is exactly "No data found for this
+    memberId". Other text in the body, or in other fields, does not count."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    message = body.get("message") if isinstance(body, dict) else None
+    return isinstance(message, str) and message.strip().rstrip(".").casefold() in NO_DATA_MESSAGES
+
+
 def get_json(url: str, tokens: dict[str, Any], params: dict[str, Any]) -> tuple[Any, str | None]:
     """One GET. Returns (body, None) on 200, or (None, stop reason) otherwise. No body text is kept.
 
@@ -131,7 +145,7 @@ def get_json(url: str, tokens: dict[str, Any], params: dict[str, Any]) -> tuple[
     except requests.RequestException:
         return None, "network_error"
     if resp.status_code == 404:
-        return None, NO_DATA if "no data found" in (resp.text or "").casefold() else "http_404"
+        return None, NO_DATA if is_no_data_answer(resp) else "http_404"
     if resp.status_code != 200:
         return None, f"http_{resp.status_code}"
     try:
@@ -171,17 +185,24 @@ def next_page(body: dict[str, Any]) -> tuple[bool, int | None]:
     is always built here, on the host this tool knows."""
     paging = body.get("paging")
     links = paging.get("links") if isinstance(paging, dict) else None
-    link = next((item for item in links or [] if isinstance(item, dict) and item.get("rel") == "next"), None)
+    if links is None:
+        return False, None
+    if not isinstance(links, list):
+        return True, None
+    link = next((item for item in links if isinstance(item, dict) and item.get("rel") == "next"), None)
     if link is None:
         return False, None
     href = link.get("href")
     if not isinstance(href, str):
         return True, None
-    api_host = urllib.parse.urlparse(API_BASE)
-    target = urllib.parse.urlparse(href)
+    try:
+        api_host = urllib.parse.urlparse(API_BASE)
+        target = urllib.parse.urlparse(href)
+        values = urllib.parse.parse_qs(target.query).get("start", [])
+    except ValueError:      # the text of this error repeats the link: it is dropped
+        return True, None
     if (target.scheme or target.netloc) and (target.scheme, target.netloc) != (api_host.scheme, api_host.netloc):
         return True, None
-    values = urllib.parse.parse_qs(target.query).get("start", [])
     if len(values) != 1 or not values[0].isascii() or not values[0].isdigit():
         return True, None
     return True, int(values[0])
@@ -228,9 +249,7 @@ def snapshot(cfg: Config, tokens: dict[str, Any], domains: list[str], out: Path,
                 if stop:
                     # LinkedIn marks the end with a "No data found" answer: read until it comes. Without
                     # a page read it means the domain is not prepared yet. Any other 404 is an error.
-                    if entry["pages"] == 0 and stop in (NO_DATA, "http_404"):
-                        stop = NO_DATA
-                    elif entry["pages"] > 0 and stop == NO_DATA:
+                    if entry["pages"] > 0 and stop == NO_DATA:
                         stop = END
                     entry["stop"] = stop
                     break
@@ -250,10 +269,8 @@ def snapshot(cfg: Config, tokens: dict[str, Any], domains: list[str], out: Path,
                     break
                 if following is None:
                     # No link. The documentation warns that paging can be incomplete after offline
-                    # processing, so an empty page ends the read and a page with rows is followed by
-                    # the next number, until the no-data answer.
-                    if not rows:
-                        break
+                    # processing, so the next number is asked for, empty page or not, until the no-data
+                    # answer. MAX_PAGES bounds the loop.
                     following = page_number + 1
                 if following in seen_pages:
                     entry["stop"] = "paging_stuck"
