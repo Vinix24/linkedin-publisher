@@ -11,11 +11,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Iterator
 
 import requests
 
 from . import (__version__, api, approval, checks, claims, cloud, dma, firstcomment, linkcomment, littletext,
-               measures, precheck, postqueue as queue, schedule, templates)
+               measures, precheck, postqueue as queue, schedule, templates, writelock)
 from .config import DEFAULT_CONFIG_NAME, Config, ConfigError, load_config
 
 TOKEN_WARN_DAYS = 7
@@ -575,6 +576,18 @@ def take_claim(cfg: Config, key: str, path: Path, retry: bool, log) -> bool:
     return False
 
 
+@contextlib.contextmanager
+def write_lock_or_stop(cfg: Config, log) -> Iterator[bool]:
+    """The write lock for a run that sends something. Yields False, after a log line, when another run
+    held it for the whole wait: the caller stops and has sent nothing."""
+    try:
+        with writelock.write_lock(cfg.lock_file):
+            yield True
+    except writelock.LockBusy as exc:
+        log(f"Another run holds the write lock ({int(exc.seconds)} s of waiting). Nothing was sent. Stopping.")
+        yield False
+
+
 REQUIRE_APPROVAL_TITLE = "LinkedIn publish stopped: approval is not required"
 REQUIRE_APPROVAL_MESSAGE = ("--require-approval was given, but [approval] required is not true in the configuration, "
                             "so nothing was sent. Set required = true under [approval].")
@@ -599,7 +612,10 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
     if only is not None:
         refuse_comment_file(only)
     if comment_retry:
-        return 0 if firstcomment.retry(cfg, only, log, alert) == firstcomment.PLACED else 1
+        with write_lock_or_stop(cfg, log) as held:
+            if not held:
+                return 1
+            return 0 if firstcomment.retry(cfg, only, log, alert) == firstcomment.PLACED else 1
     scheduled = mode == "notify" or (mode == "post" and only is None)
     report_code = 0
     if scheduled:
@@ -690,27 +706,16 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
         print("Add --post to publish it for real.")
         return 0
 
-    if cfg.lock_file.exists():
-        age = dt.datetime.now() - dt.datetime.fromtimestamp(cfg.lock_file.stat().st_mtime)
-        if age < dt.timedelta(minutes=30):
-            log(f"Another run holds the lock ({int(age.total_seconds())}s old). Stopping.")
+    # Only one run writes to LinkedIn at a time. The lock comes before the claim and before the token
+    # refresh: a run that has to wait has done nothing yet.
+    with write_lock_or_stop(cfg, log) as held:
+        if not held:
             return 1
-        log("Found a stale lock, removing it.")
-
-    # The lock above and the receipts read earlier are checks, and two runs can pass them
-    # together. The claim is the step only one of them gets. It comes before the first call
-    # to LinkedIn, the token refresh included, and before this run puts its own lock down:
-    # a run that lost the claim must not remove the lock of the run that won it.
-    key = queue.post_key(post, cfg)
-    if not take_claim(cfg, key, post.path, retry, log):
-        return 1
-    try:
-        cfg.lock_file.parent.mkdir(parents=True, exist_ok=True)
-        cfg.lock_file.touch()
-    except OSError:
-        claims.release(cfg, key)     # nothing was sent
-        raise
-    try:
+        # The receipts read earlier are a check, and two runs can pass them together. The claim is the
+        # step only one of them gets. It comes before the first call to LinkedIn, the token refresh included.
+        key = queue.post_key(post, cfg)
+        if not take_claim(cfg, key, post.path, retry, log):
+            return 1
         try:
             author = queue.author_of(post, cfg)      # a page URN or None: content_problem refused an unknown page
             if author:      # a page posts with the community token
@@ -769,8 +774,6 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
             return 1
         alert(cfg, "LinkedIn post is live", f"{post.path.stem}. The first hour counts, answer comments.")
         return report_code
-    finally:
-        cfg.lock_file.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------- measure
@@ -1035,7 +1038,11 @@ def build_parser() -> argparse.ArgumentParser:
     pub.add_argument("--retry", action="store_true",
                      help="with --file: try again after an unclear outcome, once you checked LinkedIn")
     com = sub.add_parser("comment", help="place a comment, or an answer under a comment, from a link; only with "
-                                         "the digest of the approved text. One JSON line; exit 0, 2, 3 or 4")
+                                         "the digest of the approved text. One JSON line; exit 0 to 6",
+                               description="Place a comment, or an answer under a comment, from a link. One JSON line "
+                                           "on stdout. Exit codes: 0 placed or found, 1 error, 2 refused, 3 unclear, "
+                                           "4 not found, 5 unverifiable, 6 busy (another run held the write lock for "
+                                           "300 s, nothing was sent).")
     com.add_argument("--on", required=True, metavar="LINK", help="link or URN of the post, or of the comment to answer")
     text = com.add_mutually_exclusive_group(required=True)
     text.add_argument("--text", help="the text of the comment")

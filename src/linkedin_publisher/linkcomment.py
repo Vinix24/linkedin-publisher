@@ -2,10 +2,12 @@
 
 Only with the digest of the approved text (see textdigest), checked before the link is read or any network
 call, so a changed text never leaves this machine. The normalized text goes out with the community token.
-Stdout gets one JSON line on every path; the exit code says the same (EXIT_CODES). An unclear answer is never
+Stdout gets one JSON line on every path; the exit code says the same (EXIT_CODES). A comment that is
+placed is placed under the write lock; a run that cannot get it in time answers ``busy`` (exit 6). An unclear answer is never
 sent again by itself: ``--verify`` reads the comments back, and only ``--retry-unclear`` sends again."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sys
@@ -14,14 +16,14 @@ from typing import Any
 
 import requests
 
-from . import api, claims, links
+from . import api, claims, links, writelock
 from . import postqueue as queue
 from .api import PublisherError, PublishUncertain, refuse_in_a_test_run
 from .config import Config
 from .textdigest import normalize_text, text_digest
 
 EXIT_CODES = {"placed": 0, "found": 0, "dry-run": 0, "error": 1, "refused": 2, "uncertain": 3, "not-found": 4,
-              "unverifiable": 5}
+              "unverifiable": 5, "busy": 6}
 SENDS = ("comment-attempt", "comment-retry")
 
 
@@ -42,14 +44,21 @@ def run(cfg: Config, on: str, text: str | None, text_file: str | None, digest: s
         if not dry_run:
             refuse_in_a_test_run()      # before the token, a refresh, a receipt or any network call
         body = approved_text(text, text_file, approved)
-        target = find_target(on, reply_to, None if dry_run else fetch or links.follow_redirect)
-        out["target"] = target.urn
-        if dry_run:
-            out.update(preview(cfg, target, body))
-        elif verify:
-            out.update(read_back(cfg, target, approved))
-        else:
-            out.update(place(cfg, target, body, approved, retry_unclear))
+        with contextlib.ExitStack() as held:
+            if not dry_run and not verify:
+                # Only one run writes to LinkedIn at a time. Before the link is followed, a claim is taken or a
+                # token is refreshed: a run that has to wait has done nothing yet.
+                held.enter_context(writelock.write_lock(cfg.lock_file))
+            target = find_target(on, reply_to, None if dry_run else fetch or links.follow_redirect)
+            out["target"] = target.urn
+            if dry_run:
+                out.update(preview(cfg, target, body))
+            elif verify:
+                out.update(read_back(cfg, target, approved))
+            else:
+                out.update(place(cfg, target, body, approved, retry_unclear))
+    except writelock.LockBusy as exc:
+        out.update(status="busy", error=f"lock bezet na {int(exc.seconds)} s, niets verstuurd")
     except PublisherError as exc:
         status = ("unverifiable" if isinstance(exc, Unverifiable) else
                   "uncertain" if isinstance(exc, PublishUncertain) else "refused")

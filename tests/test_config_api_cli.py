@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from linkedin_publisher import api, cli
+from linkedin_publisher import api, cli, writelock
 from linkedin_publisher.config import ConfigError, load_config
 
 
@@ -73,7 +73,8 @@ def test_publish_post_without_credentials_fails_cleanly_and_leaves_a_receipt(cfg
     rows = [json.loads(l) for f in cfg.receipts_dir.glob("*.ndjson") for l in f.read_text().splitlines()]
     assert rows[-1]["stage"] == "failed"
     assert (cfg.queue_dir / "a.md").exists()
-    assert not cfg.lock_file.exists()
+    with writelock.write_lock(cfg.lock_file, 0.5):      # the failed run gave the lock back
+        pass
 
 
 def test_scheduled_run_on_unreadable_queue_fails_loudly(tmp_path, monkeypatch, capsys):

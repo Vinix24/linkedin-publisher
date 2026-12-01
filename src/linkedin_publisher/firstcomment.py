@@ -13,7 +13,7 @@ from typing import Callable
 
 import requests
 
-from . import api, approval, claims, frontmatter
+from . import api, approval, claims, frontmatter, writelock
 from . import postqueue as queue
 from .api import PublisherError, PublishUncertain
 from .config import Config
@@ -208,18 +208,26 @@ def sweep(cfg: Config, now: dt.datetime, log, alert: Alert) -> int:
             if item.due > moment:
                 continue
             ckey = claim_key(item.key)
-            if not claims.take(cfg, ckey, f"{name}#comment"):
-                _report_held_claim(cfg, item, ckey, moment, log, alert)
-                continue
-            urn = queue.placed_urn(cfg, item.key)
-            if not urn:
-                result = _failed(cfg, item.post, item.path, log, alert,
-                                 "no receipt shows the post was placed, so there is nothing to comment on")
-            else:
-                result = place(cfg, item.post, urn, item.path, log, alert)
-            if result == FAILED:
-                claims.release(cfg, ckey)       # nothing went out
-            placed += result == PLACED
+            # The write lock comes before the claim. When another run holds it for the whole wait, the comment
+            # stays scheduled and the next scheduled run tries again; the rest would meet the same lock.
+            try:
+                with writelock.write_lock(cfg.lock_file):
+                    if not claims.take(cfg, ckey, f"{name}#comment"):
+                        _report_held_claim(cfg, item, ckey, moment, log, alert)
+                        continue
+                    urn = queue.placed_urn(cfg, item.key)
+                    if not urn:
+                        result = _failed(cfg, item.post, item.path, log, alert,
+                                         "no receipt shows the post was placed, so there is nothing to comment on")
+                    else:
+                        result = place(cfg, item.post, urn, item.path, log, alert)
+                    if result == FAILED:
+                        claims.release(cfg, ckey)       # nothing went out
+                    placed += result == PLACED
+            except writelock.LockBusy as exc:
+                log(f"Another run holds the write lock ({int(exc.seconds)} s of waiting). The comment of {name} "
+                    "stays scheduled.")
+                break
         except (PublisherError, OSError) as exc:
             log(f"First comment of {name} could not be handled: {exc}")
     return placed
