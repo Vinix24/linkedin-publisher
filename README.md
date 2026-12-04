@@ -48,9 +48,10 @@ takes a *claim* on the post, a file that only one run can create. See *One post,
 | Posting as yourself (your personal profile) | Scheduling inside LinkedIn itself |
 | Posting as a company page you have a role on (needs the optional community app) | |
 | Markdown in your files (converted to plain text) | Pinning a comment (the API has no call for it) |
-| Hashtags | Comments under other people's posts |
+| Hashtags | |
 | Private notes below the post that are never sent | |
 | A first comment under your own post, right after it or after a delay (needs the optional community app) | |
+| A comment under any post, or an answer under a comment, from a link you copy (see *Comment from a link*, needs the optional community app) | |
 
 ## Read this before you start: scheduling needs something that runs
 
