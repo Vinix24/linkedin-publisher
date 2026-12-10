@@ -657,8 +657,8 @@ LinkedIn at any moment. Since 0.12.0 that is a real lock: an exclusive `flock` o
 folder (`.publisher.lock`, or `lock_file` under `[paths]`).
 
 - It is taken by every run that writes: `publish --post` (a scheduled run, `--file`, `--retry`), the first
-  comment after a post, `publish --comment-retry`, and `comment` (also `--retry-unclear`). A dry run,
-  `--notify`, `--verify` and the commands that only read do not take it.
+  comment after a post, `publish --comment-retry`, `comment` (also `--retry-unclear`) and, since 0.13.0,
+  `reschedule`. A dry run, `--notify`, `--verify` and the commands that only read do not take it.
 - It is taken before the claim and before the token refresh. A run that has to wait has done nothing.
 - A run that does not get it tries again, within one budget of 300 seconds for the whole run (a scheduled
   `publish --post` that takes the lock for a due comment and then for the post does not wait twice). After
@@ -821,6 +821,76 @@ checks without asking them. Checks are not part of the approval key. How long a 
 [checks]
 timeout_seconds = 15   # default 15
 ```
+
+## The queue as data, and moving a slot
+
+Two commands for a program that mirrors the planning. The Markdown files stay the source: the program reads
+them through `queue --json` and changes a slot through `reschedule`, so it never has to parse the frontmatter
+itself. Both are new in 0.13.0.
+
+### `queue`
+
+```bash
+linkedin-publisher queue --json
+```
+
+`queue --json` prints one JSON document and only reads. It makes no network call, raises no alert, writes no
+receipt and no claim, and does not take the write lock, so a job may run it every few minutes while `publish`
+is posting. Without `--json` the same queue is listed for a person, one line per post.
+
+```
+{"schema": 1, "generated_at": "2026-12-10T09:00:00+01:00", "posts": [
+  {"file": "/home/me/queue/2026-12-22-example.md", "post_key": "9f2c...", "slot": "2026-12-22T14:30:00+01:00",
+   "status": null, "frontmatter_status": "queued", "language": null, "approval": "approved",
+   "claim": false, "placed": false}]}
+```
+
+- `file`: the absolute path. `post_key`: the identity of the post in the receipts and the claims.
+- `slot`: what the package computes for the post (`slot`, `slot_time`, else the weekday default), with the time
+  zone of the computer, or `null` when the post has no usable slot.
+- `status`: the latest outcome in the receipts for this post (`placed`, `attempt`, `uncertain`, `failed`, ...),
+  `null` when there is none. `frontmatter_status` is the `status` field of the file.
+- `language`: always `null`. The package has no notion of a language.
+- `approval`: `approved`, `missing`, `mismatch`, or `external` for a post that runs on the external route.
+- `claim`: a claim exists for the post. `placed`: a `placed` receipt exists.
+
+A queue that cannot be read completely is never a shorter list. The command prints
+`{"status": "error", "error": "..."}` and exits with 1.
+
+### `reschedule`
+
+```bash
+linkedin-publisher reschedule queue/2026-12-20-example.md --slot 2026-12-22 --time 14:30 \
+  --expect-slot 2026-12-20 --expect-time 10:00
+```
+
+It writes the lines `slot` and `slot_time` in the frontmatter and no other byte: not the other fields, not a
+comment behind another value, not the line endings, not the body. The approval key and the post key do not
+contain the slot, so a moved post keeps its approval and does not become a new post in the receipts. A comment
+behind the old `slot` or `slot_time` value goes with the value.
+
+- It takes the write lock first (see *One writer at a time*), before any check that could lead to a write, and
+  waits as long as `publish` does. `--lock-wait SECONDS` changes the wait.
+- It refuses, and writes nothing, when a claim or a `placed` receipt exists for the post, when the new slot is
+  not later than now plus the margin, and when the current slot is within the margin while the package would
+  still post it (its grace has not run out). A stranded post, past its grace, can be moved. The margin is 30
+  minutes; `--margin MINUTES` changes it.
+- `--expect-slot` and `--expect-time` are a compare-and-swap: when the post has another day or time now, the
+  answer is `conflict` and nothing is written. When the post already has the new slot, nothing is written and
+  the answer is `toegepast`, so a repeat after a crash is harmless.
+
+One JSON line on stdout, always: `{"status": ..., "file": ..., "slot": ..., "time": ..., "current_slot": ...,
+"reason": ...}`. `status` is `toegepast`, `geweigerd`, `conflict`, `bezet` or `error`.
+
+| Code | Meaning |
+|---|---|
+| 0 | `toegepast`: the slot was written, or was already the new one |
+| 1 | `error`: something nobody foresaw. The JSON line says what |
+| 2 | `geweigerd`: refused, nothing written. The reason says why (also a date or time that is not valid) |
+| 3 | `conflict`: the slot is not the expected one, nothing written |
+| 6 | `bezet`: another run held the write lock for the whole wait, nothing written. Run it again |
+
+A usage error (a missing argument) exits 2 as well, without a JSON line.
 
 ## Precheck: look at the coming days
 

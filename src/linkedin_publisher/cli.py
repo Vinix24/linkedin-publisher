@@ -16,7 +16,7 @@ from typing import Iterator
 import requests
 
 from . import (__version__, api, approval, checks, claims, cloud, dma, firstcomment, linkcomment, littletext,
-               measures, precheck, postqueue as queue, schedule, templates, writelock)
+               measures, precheck, postqueue as queue, queuelist, reschedule, schedule, templates, writelock)
 from .config import DEFAULT_CONFIG_NAME, Config, ConfigError, load_config
 
 TOKEN_WARN_DAYS = 7
@@ -883,6 +883,37 @@ def report_measure_failure(cfg: Config, post, key: str, slot: dt.datetime, curre
     return 1
 
 
+# --------------------------------------------------------------------- queue, reschedule
+
+def cmd_queue(cfg: Config, as_json: bool) -> int:
+    """The queue as data. Reads only: no network, no alert, no receipt, no lock. With --json stdout is one
+    document, or one error object and a non-zero exit when the queue cannot be read completely."""
+    try:
+        doc = queuelist.document(cfg)
+    except (queue.QueueUnreadable, queuelist.QueueListError) as exc:
+        if not as_json:
+            raise
+        print(json.dumps({"status": "error", "error": str(exc)}))
+        return 1
+    if as_json:
+        print(json.dumps(doc, indent=2))
+    else:
+        for entry in doc["posts"]:
+            print(queuelist.describe(entry))
+        if not doc["posts"]:
+            print(f"No posts in {cfg.queue_dir}.")
+    return 0
+
+
+def cmd_reschedule(cfg: Config, args: argparse.Namespace) -> int:
+    """Move the slot of one post. One JSON line on stdout; the exit code follows the outcome."""
+    outcome = reschedule.apply(cfg, resolve_file(cfg, args.file), args.slot, args.time,
+                               expect_slot=args.expect_slot, expect_time=args.expect_time,
+                               margin=args.margin, wait=args.lock_wait)
+    print(json.dumps(outcome.line()))
+    return outcome.exit_code
+
+
 # --------------------------------------------------------------------- precheck
 
 def cmd_precheck(cfg: Config, now: dt.datetime, days_ahead: int, as_json: bool = False) -> int:
@@ -1020,6 +1051,26 @@ def build_parser() -> argparse.ArgumentParser:
     sch.add_argument("action", choices=["install", "remove", "show"])
     sch.add_argument("--auto", action="store_true",
                      help="post automatically when due, instead of only notifying")
+    qu = sub.add_parser("queue", help="list the queue, with the slot, state and approval of every post; "
+                                      "only reads, never posts")
+    qu.add_argument("--json", action="store_true", help="print one JSON document; an unreadable queue is an "
+                                                        "error object and exit 1")
+    res = sub.add_parser("reschedule", help="move the slot of one queued post; writes only slot and slot_time, "
+                                            "takes the write lock; one JSON line, exit 0 to 6",
+                         description="Move the slot of one queued post. One JSON line on stdout. Exit codes: "
+                                     "0 applied (also when the slot was already there), 1 error, 2 refused "
+                                     "(nothing written), 3 conflict (the slot is not the expected one), "
+                                     "6 busy (another run held the write lock, nothing written).")
+    res.add_argument("file", help="the post, as a path or a name in the queue folder")
+    res.add_argument("--slot", required=True, metavar="YYYY-MM-DD", help="the new day")
+    res.add_argument("--time", required=True, metavar="HH:MM", help="the new time")
+    res.add_argument("--expect-slot", metavar="YYYY-MM-DD", help="refuse with 'conflict' unless the post now has this day")
+    res.add_argument("--expect-time", metavar="HH:MM", help="refuse with 'conflict' unless the post now has this time")
+    res.add_argument("--margin", type=int, default=reschedule.DEFAULT_MARGIN_MINUTES, metavar="MINUTES",
+                     help="the new slot must be later than now plus this, and so must a current slot that "
+                          f"would be posted (default {reschedule.DEFAULT_MARGIN_MINUTES})")
+    res.add_argument("--lock-wait", type=float, metavar="SECONDS",
+                     help=f"how long to wait for the write lock (default {int(writelock.WAIT_SECONDS)}, as publish)")
     sub.add_parser("due", help="show what is due and why other posts are skipped")
     appr = sub.add_parser("approve", help="record that a person approved this exact version of a post")
     appr.add_argument("--file", required=True, help="the post to approve")
@@ -1087,6 +1138,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(cfg, args.online, args.fail_days)
         elif command == "schedule":
             cmd_schedule(cfg, args.action, args.auto)
+        elif command == "queue":
+            return cmd_queue(cfg, args.json)
+        elif command == "reschedule":
+            return cmd_reschedule(cfg, args)
         elif command == "due":
             cmd_due(cfg, now)
         elif command == "approve":
