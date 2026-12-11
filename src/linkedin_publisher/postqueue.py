@@ -10,8 +10,10 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from . import claims, frontmatter, littletext
+from .cloud import local_timezone
 from .config import TIME_RE, Config, parse_delay
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif")
@@ -180,6 +182,35 @@ def slot_datetime(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
     else:
         hour, minute = (int(x) for x in cfg.slot_times[day.weekday()].split(":"))
     return dt.datetime.combine(day, dt.time(hour, minute))
+
+
+def slot_zone(cfg: Config) -> ZoneInfo:
+    """The zone the slots are written in: ``[slots] timezone``, else this computer's."""
+    return ZoneInfo(cfg.timezone or local_timezone())
+
+
+def wall_kind(wall: dt.datetime, zone: ZoneInfo) -> str:
+    """``ok``, ``gap`` (the wall time never occurs: the clock jumps over it) or ``fold`` (it occurs twice)."""
+    first = wall.replace(tzinfo=zone, fold=0)
+    second = wall.replace(tzinfo=zone, fold=1)
+    if first.utcoffset() != second.utcoffset():
+        return "fold" if second.astimezone(dt.UTC) > first.astimezone(dt.UTC) else "gap"
+    return "ok"
+
+
+def wall_instant(wall: dt.datetime, zone: ZoneInfo) -> dt.datetime:
+    """The UTC moment a clock showing local time first reaches ``wall``, which is when ``publish`` (it compares
+    wall time) treats the slot as reached: the first of a time that happens twice, the end of a jump."""
+    wall = wall.replace(tzinfo=None, fold=0)
+    while wall_kind(wall, zone) == "gap":
+        wall += dt.timedelta(minutes=1)
+    return wall.replace(tzinfo=zone, fold=0).astimezone(dt.UTC)
+
+
+def slot_instant(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
+    """``slot_datetime`` as an aware UTC moment, the one ``publish`` acts on. ``None`` without a usable slot."""
+    wall = slot_datetime(meta, cfg)
+    return wall_instant(wall, slot_zone(cfg)) if wall else None
 
 
 def content_problem(post: Post, cfg: Config) -> str | None:

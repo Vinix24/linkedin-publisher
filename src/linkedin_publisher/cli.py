@@ -886,15 +886,8 @@ def report_measure_failure(cfg: Config, post, key: str, slot: dt.datetime, curre
 # --------------------------------------------------------------------- queue, reschedule
 
 def cmd_queue(cfg: Config, as_json: bool) -> int:
-    """The queue as data. Reads only: no network, no alert, no receipt, no lock. With --json stdout is one
-    document, or one error object and a non-zero exit when the queue cannot be read completely."""
-    try:
-        doc = queuelist.document(cfg)
-    except (queue.QueueUnreadable, queuelist.QueueListError) as exc:
-        if not as_json:
-            raise
-        print(json.dumps({"status": "error", "error": str(exc)}))
-        return 1
+    """The queue as data. Reads only: no network, no alert, no receipt, no lock."""
+    doc = queuelist.document(cfg)
     if as_json:
         print(json.dumps(doc, indent=2))
     else:
@@ -912,6 +905,23 @@ def cmd_reschedule(cfg: Config, args: argparse.Namespace) -> int:
                                margin=args.margin, wait=args.lock_wait)
     print(json.dumps(outcome.line()))
     return outcome.exit_code
+
+
+def run_machine_command(args: argparse.Namespace) -> int:
+    """``queue --json`` and ``reschedule`` are read by a program: whatever goes wrong, stdout holds one JSON object
+    and the exit code is 1. An unexpected error names its kind, never the content of a file."""
+    try:
+        cfg = load_config(args.config)
+        return cmd_queue(cfg, True) if args.command == "queue" else cmd_reschedule(cfg, args)
+    except (ConfigError, api.PublisherError, queue.QueueUnreadable, queuelist.QueueListError, OSError) as exc:
+        message = str(exc)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: a file of the configuration, the queue or the receipts cannot be read"
+    if args.command == "queue":
+        print(json.dumps({"status": "error", "error": message}))
+    else:
+        print(json.dumps(reschedule.Outcome(reschedule.ERROR, message, Path(args.file).name).line()))
+    return 1
 
 
 # --------------------------------------------------------------------- precheck
@@ -1057,18 +1067,21 @@ def build_parser() -> argparse.ArgumentParser:
                                                         "error object and exit 1")
     res = sub.add_parser("reschedule", help="move the slot of one queued post; writes only slot and slot_time, "
                                             "takes the write lock; one JSON line, exit 0 to 6",
-                         description="Move the slot of one queued post. One JSON line on stdout. Exit codes: "
-                                     "0 applied (also when the slot was already there), 1 error, 2 refused "
-                                     "(nothing written), 3 conflict (the slot is not the expected one), "
-                                     "6 busy (another run held the write lock, nothing written).")
-    res.add_argument("file", help="the post, as a path or a name in the queue folder")
+                         description="Move the slot of one queued post. One JSON line on stdout. Exit codes: 0 applied "
+                                     "(also when the slot was already there: that confirms the wanted state only, "
+                                     "placed and claim in the JSON say whether the post is still movable), 1 error, "
+                                     "2 refused (nothing written), 3 conflict (not the expected slot), "
+                                     "6 busy (the write lock was held, nothing written).")
+    res.add_argument("file", help="the post, as a path (a bare name is looked up in the current folder, then in the "
+                                  "folder of the configuration)")
     res.add_argument("--slot", required=True, metavar="YYYY-MM-DD", help="the new day")
     res.add_argument("--time", required=True, metavar="HH:MM", help="the new time")
     res.add_argument("--expect-slot", metavar="YYYY-MM-DD", help="refuse with 'conflict' unless the post now has this day")
     res.add_argument("--expect-time", metavar="HH:MM", help="refuse with 'conflict' unless the post now has this time")
-    res.add_argument("--margin", type=int, default=reschedule.DEFAULT_MARGIN_MINUTES, metavar="MINUTES",
-                     help="the new slot must be later than now plus this, and so must a current slot that "
-                          f"would be posted (default {reschedule.DEFAULT_MARGIN_MINUTES})")
+    res.add_argument("--margin", default=str(reschedule.DEFAULT_MARGIN_MINUTES), metavar="MINUTES",
+                     help="the new slot and the current slot must both be later than now plus this, a whole "
+                          f"number from 0 to {reschedule.MAX_MARGIN_MINUTES} "
+                          f"(default {reschedule.DEFAULT_MARGIN_MINUTES}); anything else is refused")
     res.add_argument("--lock-wait", type=float, metavar="SECONDS",
                      help=f"how long to wait for the write lock (default {int(writelock.WAIT_SECONDS)}, as publish)")
     sub.add_parser("due", help="show what is due and why other posts are skipped")
@@ -1121,6 +1134,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     command = args.command or "due"
+    if command == "reschedule" or (command == "queue" and args.json):
+        return run_machine_command(args)
     try:
         if command == "init":
             cmd_init(Path(args.folder).expanduser().resolve(), args.github, args.timezone)
@@ -1139,9 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "schedule":
             cmd_schedule(cfg, args.action, args.auto)
         elif command == "queue":
-            return cmd_queue(cfg, args.json)
-        elif command == "reschedule":
-            return cmd_reschedule(cfg, args)
+            return cmd_queue(cfg, False)
         elif command == "due":
             cmd_due(cfg, now)
         elif command == "approve":

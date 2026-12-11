@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
-from conftest import Setup, snapshot
+from conftest import Setup, in_amsterdam, snapshot
 from test_write_lock import is_held
 
 from linkedin_publisher import approval, claims, postqueue as queue
@@ -78,8 +78,8 @@ def test_the_approval_state_is_the_one_approval_py_gives(tmp_path, capsys):
     signed = setup.post("approved.md", body="Two.")
     changed = setup.post("mismatch.md", body="Three.")
     setup.post("external.md", {"route_note": '"runs via a cron in a session"'}, body="Four.")
-    approval.approve(setup.cfg, signed, "Vincent")
-    approval.approve(setup.cfg, changed, "Vincent")
+    approval.approve(setup.cfg, signed, "Sam")
+    approval.approve(setup.cfg, changed, "Sam")
     changed.write_text(changed.read_text().replace("Three.", "Three, edited."), encoding="utf-8")
     entries = by_file(run_json(setup, capsys)[1])
     assert {name: entry["approval"] for name, entry in entries.items()} == {
@@ -114,7 +114,7 @@ def test_it_writes_nothing_and_reaches_nobody(tmp_path, capsys, linkedin_must_st
     setup = Setup(tmp_path, extra_toml=EXTERNAL)                    # with a notify hook that records every alert
     first = setup.post("a.md", {"slot": "2020-01-01"}, body="Old.")       # long past: would alert in a run
     setup.post("b.md", {"slot": "2026-09-23"}, body="Due.")
-    approval.approve(setup.cfg, first, "Vincent")
+    approval.approve(setup.cfg, first, "Sam")
     first.write_text(first.read_text().replace("Old.", "Old, edited."), encoding="utf-8")   # a mismatch: a note
     queue.write_receipt(setup.cfg, "placed", queue.read_post(setup.post("c.md", body="Placed.")))
     before = state_of(tmp_path)
@@ -161,3 +161,46 @@ def test_an_empty_queue_is_an_empty_list(tmp_path, capsys):
 def test_the_snapshot_helper_sees_a_change(tmp_path):
     (tmp_path / "x").write_text("1")
     assert snapshot(tmp_path) != {**snapshot(tmp_path), "x": b"2"}
+
+
+# ------------------------------------------------------------------ the slot is the moment publish acts on
+
+def first_minute_publish_takes(setup: Setup, start: dt.datetime) -> dt.datetime:
+    """Walk real minutes. At each one the wall clock of the zone is what ``publish`` is given as now."""
+    zone = queue.slot_zone(setup.cfg)
+    for step in range(0, 240):
+        moment = start + dt.timedelta(minutes=step)
+        ready, _ = queue.collect(setup.cfg, moment.astimezone(zone).replace(tzinfo=None))
+        if ready:
+            return moment
+    raise AssertionError("publish never takes the post")
+
+
+@pytest.mark.parametrize("day, clock, start", [
+    ("2026-03-29", "02:40", dt.datetime(2026, 3, 29, 0, 0, tzinfo=dt.UTC)),     # the hour that does not exist
+    ("2026-03-29", "03:00", dt.datetime(2026, 3, 29, 0, 0, tzinfo=dt.UTC)),
+    ("2026-03-29", "01:59", dt.datetime(2026, 3, 28, 23, 0, tzinfo=dt.UTC)),
+    ("2026-10-25", "02:45", dt.datetime(2026, 10, 25, 0, 0, tzinfo=dt.UTC)),    # the hour that happens twice
+    ("2026-10-25", "03:15", dt.datetime(2026, 10, 25, 0, 0, tzinfo=dt.UTC)),
+])
+def test_the_json_slot_is_the_moment_publish_takes_the_post(tmp_path, capsys, day, clock, start):
+    setup = in_amsterdam(Setup(tmp_path))
+    setup.post("a.md", {"slot": day, "slot_time": clock})
+    code, doc = run_json(setup, capsys)
+    shown = dt.datetime.fromisoformat(doc["posts"][0]["slot"])
+    assert code == 0 and shown.tzinfo is not None
+    assert shown.astimezone(dt.UTC) == first_minute_publish_takes(setup, start)
+
+
+# ------------------------------------------------------------------ one JSON exit for every failure
+
+def test_a_receipt_file_that_is_not_utf8_is_a_json_error_without_its_content(tmp_path, capsys):
+    setup = Setup(tmp_path)
+    setup.post("a.md")
+    setup.cfg.receipts_dir.mkdir(exist_ok=True)
+    (setup.cfg.receipts_dir / "bad.ndjson").write_bytes(b"\xff\xfe TOPSECRET-token-text")
+    code = setup.run("queue", "--json")
+    captured = capsys.readouterr()
+    doc = json.loads(captured.out)
+    assert code == 1 and doc["status"] == "error" and "posts" not in doc
+    assert "TOPSECRET" not in captured.out + captured.err
