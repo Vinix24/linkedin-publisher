@@ -5,7 +5,9 @@ import argparse
 import contextlib
 import datetime as dt
 import json
+import os
 import platform
+import re
 import shlex
 import subprocess
 import sys
@@ -121,11 +123,12 @@ def cmd_init(target: Path, github: bool = False, tz_name: str | None = None) -> 
     for name, content in files:
         path = target / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
+        try:        # exclusive: a file that is there, or appears meanwhile, is never overwritten
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if name == ".env" else 0o666)
+        except FileExistsError:
             continue
-        path.write_text(content, encoding="utf-8")
-        if name == ".env":
-            path.chmod(0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as fh:
+            fh.write(content)
         created.append(name)
     (target / "published").mkdir(exist_ok=True)
     print(f"Initialized {target}")
@@ -1104,9 +1107,24 @@ def days_ahead_arg(value: str) -> int:
 
 class Parser(argparse.ArgumentParser):
     """An argument error of a command that a program reads is one JSON line on stdout and exit 2, never the usage
-    text on stderr. ``machine`` returns the command (``reschedule`` or ``queue``) when this run is such a command,
-    judged from the words given, else None."""
-    machine: Callable[[], str | None] = staticmethod(lambda: None)
+    text on stderr. The command is the one argparse chose: the subcommand action writes its name into the
+    namespace of the run before it parses the rest, so an option value such as ``--config reschedule`` is never
+    taken for a command, and an error that only the main parser meets (``unrecognized arguments``) knows it too."""
+    state: argparse.Namespace | None = None         # on the main parser: the namespace of this run
+    main_parser: Parser | None = None               # on a subcommand parser: the main parser
+    words: list[str] = []                           # on the main parser: the words of this run
+
+    def parse_known_args(self, args=None, namespace=None):
+        return super().parse_known_args(args, self.state if namespace is None else namespace)
+
+    def machine(self) -> str | None:
+        """``reschedule``, or ``queue`` given ``--json`` (also ``--json=x`` and the abbreviations argparse accepts)."""
+        root = self.main_parser or self
+        command = getattr(root.state, "command", None)
+        after = root.words[root.words.index("queue") + 1:] if command == "queue" else []
+        if command == "reschedule" or any(re.fullmatch(r"--j(s(on?)?)?(=.*)?", word) for word in after[:after.index("--") if "--" in after else None]):
+            return command
+        return None
 
     def error(self, message: str):
         kind = self.machine()
@@ -1118,11 +1136,13 @@ class Parser(argparse.ArgumentParser):
 
 
 def build_parser(words: list[str] | None = None) -> argparse.ArgumentParser:
-    """``words`` are the arguments of this run: they decide whether an argument error is a JSON line."""
+    """``words`` are the arguments of this run: with the command that argparse chose they decide whether an
+    argument error is a JSON line."""
     words = sys.argv[1:] if words is None else words
     parser = Parser(
         prog="linkedin-publisher",
         description="Queue LinkedIn posts as Markdown files and publish them. A person presses the button.")
+    parser.state, parser.words = argparse.Namespace(), words
     parser.add_argument("--config", help=f"path to {DEFAULT_CONFIG_NAME} "
                                           "(default: $LINKEDIN_PUBLISHER_CONFIG or ./publisher.toml)")
     parser.add_argument("--version", action="version", version=__version__)
@@ -1168,10 +1188,6 @@ def build_parser(words: list[str] | None = None) -> argparse.ArgumentParser:
                                      "placed and claim in the JSON say whether the post is still movable), 1 error, "
                                      "2 refused (nothing written), 3 conflict (not the expected slot), "
                                      "6 busy (the write lock was held, nothing written).")
-    def machine() -> str | None:
-        return "reschedule" if "reschedule" in words else "queue" if "queue" in words and "--json" in words else None
-
-    parser.machine = qu.machine = res.machine = machine
     res.add_argument("file", help="the post, as a path (a bare name is looked up in the current folder, then in the "
                                   "folder of the configuration)")
     res.add_argument("--slot", required=True, metavar="YYYY-MM-DD", help="the new day")
@@ -1233,6 +1249,8 @@ def build_parser(words: list[str] | None = None) -> argparse.ArgumentParser:
                       help="read the comments back and look for this text from you; sends nothing")
     look.add_argument("--retry-unclear", action="store_true",
                       help="send again after an unclear attempt, once a person checked the comment is not there")
+    for subcommand in sub.choices.values():
+        subcommand.main_parser = parser
     return parser
 
 

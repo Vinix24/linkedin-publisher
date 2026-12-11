@@ -72,11 +72,15 @@ def margin_of(value: int | str) -> int:
 
 _SLOT_KEY = re.compile(r"(slot|slot_time)[ \t]*:(.*)$")
 _COMMENT = re.compile(r"[ \t]+#.*$")
+_SLOT_LINE = re.compile(rb"(slot|slot_time)[ \t]*:")
 
 
 def without_slot_lines(raw: bytes) -> bytes:
-    """The file without its ``slot`` and ``slot_time`` lines: what a ``reschedule`` does not touch."""
-    return b"".join(line for line in raw.splitlines(keepends=True) if not re.match(rb"(slot|slot_time)[ \t]*:", line))
+    """The file without its ``slot`` and ``slot_time`` lines in the frontmatter: what a ``reschedule`` does not
+    touch. A line of the text that starts with ``slot:`` is not one of them: a change there is a person at work."""
+    lines = raw.splitlines(keepends=True)
+    closing = next((i for i in range(1, len(lines)) if lines[i].strip() == b"---"), 0) if lines[:1] and lines[0].strip() == b"---" else 0
+    return b"".join(line for i, line in enumerate(lines) if not (0 < i < closing and _SLOT_LINE.match(line)))
 
 
 def single_line_problem(raw: str) -> str | None:

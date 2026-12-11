@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import CLEANUPS
 from test_comment_command import DIGEST, POST_LINK, TEXT, lp, run  # noqa: F401  (lp is a fixture)
 from test_comment_delay import make, scheduled_post, tick
 from test_first_comment import with_comment
@@ -87,8 +88,9 @@ def test_two_processes_are_never_inside_together(lock, tmp_path):
 
 
 def test_a_wait_that_runs_out_gives_up_and_the_holder_is_left_alone(lock, tmp_path):
-    held = tmp_path / "held.log"
-    first = worker(lock, held, "a", 3.0, 30)
+    held, release = tmp_path / "held.log", tmp_path / "release"
+    first = subprocess.Popen([sys.executable, str(WORKER), str(lock), str(held), "a", "0", "30", "--release", str(release)])
+    CLEANUPS.append(lambda: (release.touch(), first.wait(15)))
     wait_for(lambda: lines(held) == ["a in"])
     log = tmp_path / "second.log"
     started = time.monotonic()
@@ -97,6 +99,7 @@ def test_a_wait_that_runs_out_gives_up_and_the_holder_is_left_alone(lock, tmp_pa
     assert time.monotonic() - started >= 0.5
     assert lines(log) == ["b busy"]
     assert lock.read_text().strip() == str(first.pid)      # the loser did not wipe the holder's pid
+    release.touch()                                         # the holder lets go on this signal, not after a time
     assert first.wait(30) == 0
 
 

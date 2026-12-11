@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import Setup
+from conftest import CLEANUPS, Setup
 from test_comment_delay import make as delayed_setup
 from test_comment_delay import scheduled_post
 from test_measure import NOW as MEASURE_NOW
@@ -38,6 +38,7 @@ class Handover:
         extra = [str(self.path), *move, str(self.go)] if move else []
         self.proc = subprocess.Popen([sys.executable, str(WORKER), str(setup.cfg.lock_file), str(self.log), "holder",
                                       "0", "5", *extra, "--release", str(self.release)])
+        CLEANUPS.append(lambda: (self.release.touch(), self.proc.wait(15)))     # let go, whatever the test did
         wait_for(lambda: lines(self.log)[:1] == ["holder in"])
         assert is_held(setup.cfg.lock_file)                                    # the starting state, before any wait
         real_sleep = writelock.time.sleep
@@ -118,8 +119,10 @@ def test_the_margin_is_judged_with_a_clock_read_after_the_lock(tmp_path, monkeyp
     before = path.read_bytes()
     hand.arm()
     # 09:35 is outside the margin at 09:00, which is what a clock read before the lock says, and inside it at 09:10
-    monkeypatch.setattr(queue, "wall_now", lambda *_: dt.datetime(2099, 1, 5, 9, 10 if "holder out" in lines(hand.log) else 0))
-    outcome = reschedule.apply(setup.cfg, path, "2099-01-05", "09:35", margin=30, wait=10)
+    def clock() -> dt.datetime:
+        return dt.datetime(2099, 1, 5, 9, 10 if "holder out" in lines(hand.log) else 0)
+
+    outcome = reschedule.apply(setup.cfg, path, "2099-01-05", "09:35", margin=30, wait=10, now=clock)
     hand.finish()
     assert outcome.status == "geweigerd" and "nu + 30" in outcome.reason and path.read_bytes() == before
 

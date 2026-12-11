@@ -192,6 +192,14 @@ def scheduled(cfg: Config) -> list[Scheduled]:
     return found
 
 
+def _fail_unreadable_due(cfg: Config, item: Scheduled, log, alert: Alert, budget: writelock.Budget) -> None:
+    """Written into the post file, so under the write lock, and judged again there: a person may have approved or fixed it."""
+    with writelock.write_lock(cfg.lock_file, budget=budget):
+        again = next((s for s in scheduled(cfg) if s.path == item.path), None)
+        if again is not None and again.due is None:
+            _failed(cfg, again.post, again.path, log, alert, "the comment_due field is missing or not a time")
+
+
 def sweep(cfg: Config, now: dt.datetime, log, alert: Alert, budget: writelock.Budget | None = None) -> int:
     """Place every scheduled comment whose time has come. Returns how many were placed.
 
@@ -208,7 +216,7 @@ def sweep(cfg: Config, now: dt.datetime, log, alert: Alert, budget: writelock.Bu
         name = item.path.name
         try:
             if item.due is None:
-                _failed(cfg, item.post, item.path, log, alert, "the comment_due field is missing or not a time")
+                _fail_unreadable_due(cfg, item, log, alert, budget)
                 continue
             if item.due > moment:
                 continue

@@ -94,7 +94,8 @@ linkedin-publisher init
 ```
 
 `init` creates `publisher.toml`, an empty `.env`, a `.gitignore`, a `queue/` folder with an
-example post and an empty `published/` folder. It never overwrites a file that exists.
+example post and an empty `published/` folder. It never overwrites a file that exists: each file is created
+in one step that fails when the file is there, so two `init` runs at once leave it byte for byte as it is.
 
 ## Set up LinkedIn
 
@@ -907,7 +908,9 @@ One JSON line on stdout, always: `{"status": ..., "file": ..., "slot": ..., "tim
 
 Every argument error is one JSON line with `geweigerd` and exit 2 as well, a missing argument and a value that
 looks like an option (`--lock-wait -inf`, `--margin -5`) included. `queue --json` answers an argument error with
-`{"status": "error", "error": "..."}` and exit 2. The commands for a person keep the usage message of `argparse`.
+`{"status": "error", "error": "..."}` and exit 2. This holds for `--json=true`, an abbreviation such as `--js`,
+and an unknown option after the command. The command is the one `argparse` chose, not a word in the arguments:
+`--config reschedule publish --bogus` is a `publish` error. The commands for a person keep the usage message.
 
 ## Precheck: look at the coming days
 

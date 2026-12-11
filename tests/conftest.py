@@ -46,6 +46,17 @@ def write_post(cfg, name: str, meta: dict, body: str = "Hello world.") -> Path:
 WEDNESDAY_10 = dt.datetime(2026, 9, 23, 10, 0)
 
 
+CLEANUPS: list = []
+
+
+@pytest.fixture(autouse=True)
+def stop_the_second_processes():
+    """What a test registers in ``CLEANUPS`` runs after it, also when an assertion failed halfway."""
+    yield
+    while CLEANUPS:
+        CLEANUPS.pop()()
+
+
 @pytest.fixture
 def process_zone(monkeypatch):
     """``process_zone("Asia/Kolkata")`` sets ``TZ`` and ``time.tzset()``: the local time every part of the package
