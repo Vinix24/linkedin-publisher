@@ -43,6 +43,7 @@ class Post:
     document: Path | None = None
     comment: str | None = None
     comment_path: Path | None = None
+    raw: str = ""             # the text of the file as it was read, to see under the lock whether it changed
 
 
 COMMENT_SUFFIX = ".comment.md"
@@ -99,7 +100,7 @@ def parse_post(md_path: Path, raw: str) -> Post:
                 fm_lines=fm_lines, image=find_image(md_path), video=find_video(md_path),
                 document=find_document(md_path),
                 comment=comment_path.read_text(encoding="utf-8").strip() if has_comment else None,
-                comment_path=comment_path if has_comment else None)
+                comment_path=comment_path if has_comment else None, raw=raw)
 
 
 @dataclass
@@ -185,8 +186,20 @@ def slot_datetime(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
 
 
 def slot_zone(cfg: Config) -> ZoneInfo:
-    """The zone the slots are written in: ``[slots] timezone``, else this computer's."""
-    return ZoneInfo(cfg.timezone or local_timezone())
+    """The one zone of every clock in the package: ``[slots] timezone``, else ``TZ`` from the environment when it
+    names an IANA zone (the cloud workflow sets it on a runner that has UTC in /etc/localtime), else the zone of
+    /etc/localtime, else UTC. ``publish``, ``queue --json`` and ``reschedule`` all take their "now" from it."""
+    if cfg.timezone:
+        return ZoneInfo(cfg.timezone)
+    try:
+        return ZoneInfo(os.environ.get("TZ", "").lstrip(":"))
+    except (ValueError, OSError, KeyError):         # empty, not a name, or a name this system does not have
+        return ZoneInfo(local_timezone())
+
+
+def wall_now(cfg: Config) -> dt.datetime:
+    """Now as naive wall time in ``slot_zone``, what ``publish`` compares a slot with. The fold is kept."""
+    return dt.datetime.now(slot_zone(cfg)).replace(tzinfo=None)
 
 
 def wall_kind(wall: dt.datetime, zone: ZoneInfo) -> str:
@@ -201,10 +214,10 @@ def wall_kind(wall: dt.datetime, zone: ZoneInfo) -> str:
 def wall_instant(wall: dt.datetime, zone: ZoneInfo) -> dt.datetime:
     """The UTC moment a clock showing local time first reaches ``wall``, which is when ``publish`` (it compares
     wall time) treats the slot as reached: the first of a time that happens twice, the end of a jump."""
-    wall = wall.replace(tzinfo=None, fold=0)
+    wall = wall.replace(tzinfo=None)        # a fold=1 reading (the second 02:40) stays the second one
     while wall_kind(wall, zone) == "gap":
         wall += dt.timedelta(minutes=1)
-    return wall.replace(tzinfo=zone, fold=0).astimezone(dt.UTC)
+    return wall.replace(tzinfo=zone).astimezone(dt.UTC)
 
 
 def slot_instant(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
@@ -295,6 +308,24 @@ def held_by_earlier_attempt(cfg: Config, post: Post) -> bool:
     return bool(post.meta.get(cfg.measure_line_field)) and claims.held_for_file(cfg, post.path.name)
 
 
+def window_problem(post: Post, cfg: Config, now: dt.datetime) -> tuple[str, bool] | None:
+    """Why a post with ``post.due`` is not to be posted at ``now`` (wall time): (reason, stranded), or None."""
+    expires = post.meta.get(cfg.expires_key)
+    if expires:
+        try:
+            if dt.date.fromisoformat(expires) < now.date():
+                return f"{cfg.expires_key} {expires} has passed", False
+        except ValueError:
+            pass
+    due = post.due
+    if due > now:
+        return f"scheduled for {due:%Y-%m-%d %H:%M}", False
+    if now - due > dt.timedelta(minutes=cfg.grace_minutes):
+        return (f"slot {due:%Y-%m-%d %H:%M} is more than {cfg.grace_minutes} "
+                "minutes ago, not posting late"), True
+    return None
+
+
 def collect(cfg: Config, now: dt.datetime) -> tuple[list[Post], list[Post]]:
     """Return (ready to post, skipped with a reason)."""
     ready: list[Post] = []
@@ -348,24 +379,9 @@ def collect(cfg: Config, now: dt.datetime) -> tuple[list[Post], list[Post]]:
             continue
         post.due = due
 
-        expires = post.meta.get(cfg.expires_key)
-        if expires:
-            try:
-                if dt.date.fromisoformat(expires) < now.date():
-                    post.reason = f"{cfg.expires_key} {expires} has passed"
-                    skipped.append(post)
-                    continue
-            except ValueError:
-                pass
-
-        if due > now:
-            post.reason = f"scheduled for {due:%Y-%m-%d %H:%M}"
-            skipped.append(post)
-            continue
-        if now - due > dt.timedelta(minutes=cfg.grace_minutes):
-            post.stranded = True
-            post.reason = (f"slot {due:%Y-%m-%d %H:%M} is more than {cfg.grace_minutes} "
-                           "minutes ago, not posting late")
+        window = window_problem(post, cfg, now)
+        if window:
+            post.reason, post.stranded = window
             skipped.append(post)
             continue
 

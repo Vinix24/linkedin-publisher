@@ -306,16 +306,25 @@ def refuse_comment_file(path: Path) -> None:
                                  f"post: {path.name[:-len(queue.COMMENT_SUFFIX)]}.md")
 
 
-def cmd_approve(cfg: Config, path: Path, by: str) -> None:
+def cmd_approve(cfg: Config, path: Path, by: str, lock_wait: float | None = None) -> int:
+    """Read, check and replace the file under the write lock, so a ``reschedule`` or a ``publish`` cannot slip
+    between. Returns 6 when another run held the lock for the whole wait: nothing is written."""
     refuse_comment_file(path)
     if not path.exists():
         raise api.PublisherError(f"{path} does not exist.")
-    key = approval.approve(cfg, path, by)
+    try:
+        with writelock.write_lock(cfg.lock_file, lock_wait):
+            key = approval.approve(cfg, path, by)
+    except writelock.LockBusy as exc:
+        print(f"ERROR: another run holds the write lock ({int(exc.seconds)} s of waiting). Nothing was written.",
+              file=sys.stderr)
+        return 6
     print(f"Approved {path.name} as {by.strip()}.")
     print(f"  key {key[:12]}, over the text, format, alt text, title, media and page as they are now.")
     print("  Change any of those and the approval no longer counts. Changing the slot does not.")
     if measures.line_of(queue.read_post(path), cfg):
         print("  The measured number in the measure line is not part of the key. Nothing else in the post may change.")
+    return 0
 
 
 def resolve_file(cfg: Config, raw: str) -> Path:
@@ -592,13 +601,28 @@ def log_busy(log, exc: writelock.LockBusy) -> None:
     log(f"Another run holds the write lock ({int(exc.seconds)} s of waiting). Nothing was sent. Stopping.")
 
 
+def changed_under_lock(cfg: Config, post: queue.Post, queued: bool, now: dt.datetime) -> str | None:
+    """Why the post chosen before the lock is not the one to send now, or None. The file is read again under the
+    lock: a different text (a new slot from ``reschedule``, a new approval) means the choice was made on another
+    version. A queued post is also judged again against ``now``, a clock that ran on while the lock was awaited. The
+    grace period is not: it was judged when the post was chosen, and a wait for the lock does not strand it."""
+    try:
+        fresh = post.path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        fresh = None
+    if fresh != post.raw:
+        return f"{post.path.name} changed or disappeared after it was chosen."
+    problem = queue.window_problem(post, cfg, now) if queued else None
+    return f"{post.path.name} is no longer to be posted: {problem[0]}." if problem and not problem[1] else None
+
+
 REQUIRE_APPROVAL_TITLE = "LinkedIn publish stopped: approval is not required"
 REQUIRE_APPROVAL_MESSAGE = ("--require-approval was given, but [approval] required is not true in the configuration, "
                             "so nothing was sent. Set required = true under [approval].")
 
 
 def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, retry: bool = False,
-                require_approval: bool = False, comment_retry: bool = False) -> int:
+                require_approval: bool = False, comment_retry: bool = False, lock_wait: float | None = None) -> int:
     """mode: dry (show) | notify (signal, never post) | post (post for real).
 
     ``require_approval`` is for a job nobody watches. ``[approval] required`` is off by default, and a
@@ -613,7 +637,8 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
         alert(cfg, REQUIRE_APPROVAL_TITLE, REQUIRE_APPROVAL_MESSAGE)
         raise api.PublisherError(REQUIRE_APPROVAL_MESSAGE)
     log = make_log(cfg)
-    budget = writelock.Budget()      # one wait for the whole run, however many times it takes the lock
+    started = time.monotonic()
+    budget = writelock.Budget(lock_wait)      # one wait for the whole run, however many times it takes the lock
     if only is not None:
         refuse_comment_file(only)
     if comment_retry:
@@ -719,6 +744,10 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
     # refresh: a run that has to wait has done nothing yet.
     with write_lock_or_stop(cfg, log, budget) as held:
         if not held:
+            return 1
+        moved = changed_under_lock(cfg, post, only is None, now + dt.timedelta(seconds=time.monotonic() - started))
+        if moved:
+            log(f"{moved} Nothing was sent. Stopping.")
             return 1
         # The receipts read earlier are a check, and two runs can pass them together. The claim is the
         # step only one of them gets. It comes before the first call to LinkedIn, the token refresh included.
@@ -1082,12 +1111,14 @@ def build_parser() -> argparse.ArgumentParser:
                      help="the new slot and the current slot must both be later than now plus this, a whole "
                           f"number from 0 to {reschedule.MAX_MARGIN_MINUTES} "
                           f"(default {reschedule.DEFAULT_MARGIN_MINUTES}); anything else is refused")
-    res.add_argument("--lock-wait", type=float, metavar="SECONDS",
-                     help=f"how long to wait for the write lock (default {int(writelock.WAIT_SECONDS)}, as publish)")
+    res.add_argument("--lock-wait", metavar="SECONDS",
+                     help=f"how long to wait for the write lock: a number from 0 to {int(writelock.MAX_WAIT_SECONDS)} "
+                          f"(default {int(writelock.WAIT_SECONDS)}, as publish); anything else is refused")
     sub.add_parser("due", help="show what is due and why other posts are skipped")
     appr = sub.add_parser("approve", help="record that a person approved this exact version of a post")
     appr.add_argument("--file", required=True, help="the post to approve")
     appr.add_argument("--by", required=True, help="who approves it; written into the file")
+    add_lock_wait(appr)
     sub.add_parser("check", help="dry run over the whole queue, no network")
     meas = sub.add_parser("measure", help="update the measured number in queued posts, never posts")
     meas.add_argument("--days-ahead", type=days_ahead_arg, default=1, metavar="N",
@@ -1105,6 +1136,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="for a job nobody watches: stop with an error and a notification, and send nothing, "
                           "unless [approval] required = true in the configuration")
     pub.add_argument("--file", help="post this file now, outside its slot")
+    add_lock_wait(pub)
     pub.add_argument("--comment-retry", action="store_true",
                      help="with --file: place the first comment of a post that is live, after you checked "
                           "LinkedIn. Refused when a receipt shows the comment was placed")
@@ -1116,6 +1148,7 @@ def build_parser() -> argparse.ArgumentParser:
                                            "on stdout. Exit codes: 0 placed or found, 1 error, 2 refused, 3 unclear, "
                                            "4 not found, 5 unverifiable, 6 busy (another run held the write lock for "
                                            "300 s, nothing was sent).")
+    add_lock_wait(com)
     com.add_argument("--on", required=True, metavar="LINK", help="link or URN of the post, or of the comment to answer")
     text = com.add_mutually_exclusive_group(required=True)
     text.add_argument("--text", help="the text of the comment")
@@ -1131,6 +1164,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def lock_wait_arg(value: str) -> float:
+    try:
+        return writelock.wait_of(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def add_lock_wait(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--lock-wait", type=lock_wait_arg, metavar="SECONDS",
+                         help=f"how long to wait for the write lock: a number from 0 to {int(writelock.MAX_WAIT_SECONDS)} "
+                              f"(default {int(writelock.WAIT_SECONDS)})")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     command = args.command or "due"
@@ -1141,7 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
             cmd_init(Path(args.folder).expanduser().resolve(), args.github, args.timezone)
             return 0
         cfg = load_config(args.config)
-        now = dt.datetime.now()
+        now = queue.wall_now(cfg)
         if command == "auth":
             api.authorize(cfg, make_log(cfg), args.app)
         elif command == "refresh":
@@ -1158,7 +1204,7 @@ def main(argv: list[str] | None = None) -> int:
         elif command == "due":
             cmd_due(cfg, now)
         elif command == "approve":
-            cmd_approve(cfg, resolve_file(cfg, args.file), args.by)
+            return cmd_approve(cfg, resolve_file(cfg, args.file), args.by, args.lock_wait)
         elif command == "check":
             cmd_check(cfg)
         elif command == "measure":
@@ -1173,10 +1219,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.comment_retry and (args.retry or mode != "dry"):
                 raise api.PublisherError("--comment-retry stands alone with --file: it takes neither "
                                          "--retry, --post nor --notify.")
-            return cmd_publish(cfg, now, mode, only, args.retry, args.require_approval, args.comment_retry)
+            return cmd_publish(cfg, now, mode, only, args.retry, args.require_approval, args.comment_retry,
+                               args.lock_wait)
         elif command == "comment":
             return linkcomment.run(cfg, args.on, args.text, args.text_file, args.text_digest, args.reply_to,
-                                   args.dry_run, args.verify, args.retry_unclear)
+                                   args.dry_run, args.verify, args.retry_unclear, lock_wait=args.lock_wait)
         return 0
     except (ConfigError, api.PublisherError, schedule.ScheduleError, queue.QueueUnreadable) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

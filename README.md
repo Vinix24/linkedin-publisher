@@ -616,7 +616,9 @@ format, the alt text, the title, and the bytes of the image, video or PDF. Chang
 those and the approval stops counting. Change the slot, the status or any other field and it
 keeps counting. Writing the three fields does not change the key. Running `approve` again
 overwrites all three. `approve` refuses a post that has a content problem, or that a receipt
-shows as already posted, and `--by` has no default.
+shows as already posted, and `--by` has no default. It reads, checks and replaces the file under the write lock
+(see *One writer at a time*), so a `reschedule` cannot be undone by it, and it waits as long as `publish` does.
+When another run holds the lock for the whole wait, nothing is written and the exit code is 6.
 
 With `required = true`, a scheduled `publish --post` looks at every due post before it sends
 anything:
@@ -660,6 +662,14 @@ folder (`.publisher.lock`, or `lock_file` under `[paths]`).
   comment after a post, `publish --comment-retry`, `comment` (also `--retry-unclear`) and, since 0.13.0,
   `reschedule`. A dry run, `--notify`, `--verify` and the commands that only read do not take it.
 - It is taken before the claim and before the token refresh. A run that has to wait has done nothing.
+  `approve` takes it as well, 6 being its exit code when the wait runs out.
+- `publish` reads the post it sends again once it has the lock. A different text (a new slot from `reschedule`,
+  a new approval) means it was chosen on another version: nothing is sent, no claim is taken, no token is
+  refreshed, the log says so and the exit code is 1. A queued post is also judged again against the clock read
+  after the lock: its `expires` day may have passed. The grace period is not, a wait does not strand a post.
+- `--lock-wait SECONDS` on `publish`, `comment`, `approve` and `reschedule` changes the wait: a finite number
+  from 0 to 3600. Anything else (`abc`, `nan`, `inf`, `-1`, `3601`) is a usage error with exit 2, for
+  `reschedule` a JSON line with `geweigerd` and nothing written.
 - A run that does not get it tries again, within one budget of 300 seconds for the whole run (a scheduled
   `publish --post` that takes the lock for a due comment and then for the post does not wait twice). After
   that `publish` logs one line and exits with 1, and `comment` prints `{"status": "busy", ...}` and exits
@@ -844,8 +854,10 @@ write lock. Without `--json` the queue is listed for a person.
 ```
 
 - `slot`: the moment `publish` treats the slot as reached, with the offset of that day, or `null` without a
-  usable slot. The slot is a wall time in `[slots] timezone` (an IANA name such as `Europe/Amsterdam`, default:
-  the zone of this computer). A time the clock jumps over (spring) shows the end of the jump. A time that
+  usable slot. The slot is a wall time in one zone, the same one `publish` and `reschedule` use for "now": `[slots]
+  timezone` (an IANA name such as `Europe/Amsterdam`), else the `TZ` environment variable when it names an IANA
+  zone (the generated GitHub workflow sets it on a runner whose own zone is UTC), else the zone of
+  `/etc/localtime`, else UTC. A time the clock jumps over (spring) shows the end of the jump. A time that
   happens twice (autumn) shows the first one.
 - `status`: the latest outcome in the receipts, `null` when there is none. `frontmatter_status` is the `status`
   field of the file. `language` is always `null`. `approval`: `approved`, `missing`, `mismatch` or `external`.
@@ -867,11 +879,12 @@ the body. A comment behind the old `slot` or `slot_time` goes with the value. A 
 key and its post key.
 
 - It takes the write lock first (see *One writer at a time*) and waits as long as `publish` does.
-  `--lock-wait SECONDS` changes the wait.
+  `--lock-wait SECONDS` changes the wait (0 to 3600). "Now" is read after the lock is taken, so a long wait
+  cannot make the margin shorter than it says.
 - It refuses, and writes nothing, when any claim names the file (under any text), when a `placed` receipt
   exists, when the new slot is not later than now plus the margin, and when the current slot is not later than
   now plus the margin, however long ago it was. `--margin MINUTES` is a whole number from 0 to 1440, default 30.
-- All times are compared as UTC moments. A new slot that does not exist (the clock jumps over it) or happens
+- All times are compared as UTC moments, in the zone described under `queue`. A new slot that does not exist (the clock jumps over it) or happens
   twice is refused. A `slot` or `slot_time` that is not one plain line (a block scalar, a continued value)
   is refused.
 - `--expect-slot` and `--expect-time` are a compare-and-swap: another day or time now is a `conflict`. When the

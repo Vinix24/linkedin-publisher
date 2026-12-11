@@ -5,12 +5,13 @@ post placed twice, or placed at once. In this order: the write lock (as ``publis
 ``slot_time`` that is not one plain line refuses; a slot that is already the new one is "toegepast" without a
 write (that confirms the wanted state only, ``placed`` and ``claim`` say whether the post is still movable);
 a placed receipt or any claim on the file refuses; the compare-and-swap ("conflict"); a new or current slot not
-after now + margin refuses. Times are UTC moments computed from the wall time in the zone of the package, and
-a new wall time that does not exist or happens twice is refused. One JSON line per outcome, nothing to LinkedIn."""
+after now + margin refuses, with a "now" read after the lock was taken. Times are UTC moments computed from the
+wall time in the zone of the package, and a new wall time that does not exist or happens twice is refused. One JSON line per outcome, nothing to LinkedIn."""
 from __future__ import annotations
 
 import datetime as dt
 import re
+from typing import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,16 +95,18 @@ def single_line_problem(raw: str) -> str | None:
 
 def apply(cfg: Config, path: Path, slot: str, time: str, *, expect_slot: str | None = None,
           expect_time: str | None = None, margin: int | str = DEFAULT_MARGIN_MINUTES, wait: float | None = None,
-          now: dt.datetime | None = None) -> Outcome:
+          now: dt.datetime | Callable[[], dt.datetime] | None = None) -> Outcome:
     """Move the post at ``path`` to ``slot`` (YYYY-MM-DD) and ``time`` (HH:MM), local wall time in the zone of
-    the package. ``now`` is a moment: aware, or naive local wall time. ``wait`` is how long to wait for the write
-    lock (default: that of ``publish``)."""
+    the package. ``now`` is a moment: aware, or naive wall time in that zone, or a function that returns one, which is
+    called after the write lock is taken. ``wait`` is how long to wait for the write lock (default: that of
+    ``publish``)."""
     name = path.name
     try:
         new_day, new_time = _day(slot), _clock(time)
         want_day = _day(expect_slot) if expect_slot else None
         want_time = _clock(expect_time) if expect_time else None
         minutes = margin_of(margin)
+        wait = None if wait is None else writelock.wait_of(wait)
         zone = queue.slot_zone(cfg)
     except ValueError as exc:
         return Outcome(REFUSED, str(exc), name)
@@ -113,16 +116,9 @@ def apply(cfg: Config, path: Path, slot: str, time: str, *, expect_slot: str | N
     if kind != "ok":
         why = "does not exist: the clock jumps over it" if kind == "gap" else "happens twice: the clock goes back over it"
         return Outcome(REFUSED, f"{new_day.isoformat()} {new_time} {why} in {zone.key}. Choose another time", **shown)
-    if now is None:
-        moment = dt.datetime.now(dt.UTC)
-    elif now.tzinfo is None:
-        moment = queue.wall_instant(now, zone)
-    else:
-        moment = now.astimezone(dt.UTC)
-
     try:
         with writelock.write_lock(cfg.lock_file, wait):
-            return _under_lock(cfg, path, new_day, new_time, target, want_day, want_time, minutes, moment, zone, shown)
+            return _under_lock(cfg, path, new_day, new_time, target, want_day, want_time, minutes, now, zone, shown)
     except writelock.LockBusy as exc:
         return Outcome(BUSY, f"lock bezet na {int(exc.seconds)} s, niets geschreven", **shown)
     except (PublisherError, queue.QueueUnreadable, OSError) as exc:
@@ -132,7 +128,7 @@ def apply(cfg: Config, path: Path, slot: str, time: str, *, expect_slot: str | N
 
 
 def _under_lock(cfg: Config, path: Path, new_day: dt.date, new_time: str, target: dt.datetime,
-                want_day: dt.date | None, want_time: str | None, margin: int, now: dt.datetime, zone,
+                want_day: dt.date | None, want_time: str | None, margin: int, now, zone,
                 shown: dict) -> Outcome:
     seen: dict = {}
 
@@ -168,7 +164,9 @@ def _under_lock(cfg: Config, path: Path, new_day: dt.date, new_time: str, target
             (want_time and (current is None or f"{current:%H:%M}" != want_time)):
         return out(CONFLICT, "het huidige slot is niet het verwachte slot", current)
 
-    earliest = now + dt.timedelta(minutes=margin)
+    moment = now() if callable(now) else now or dt.datetime.now(dt.UTC)       # read under the lock, not before it
+    moment = queue.wall_instant(moment, zone) if moment.tzinfo is None else moment.astimezone(dt.UTC)
+    earliest = moment + dt.timedelta(minutes=margin)
     if queue.wall_instant(target, zone) <= earliest:
         return out(REFUSED, f"het nieuwe slot ligt niet na nu + {margin} minuten", current)
     if current is not None and queue.wall_instant(current, zone) <= earliest:
