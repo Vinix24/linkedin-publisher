@@ -10,7 +10,7 @@ from test_comment_delay import make as delayed_setup
 from test_comment_delay import scheduled_post
 from test_measure import NOW as MEASURE_NOW
 from test_measure import approve, measure, measured_post, metered  # noqa: F401  (metered is a fixture)
-from test_read_under_lock import Handover, machine
+from test_read_under_lock import MOVE_DAY, Handover, machine
 
 from linkedin_publisher import cli, firstcomment, measures, writelock
 from linkedin_publisher import postqueue as queue
@@ -31,6 +31,50 @@ def test_measure_leaves_a_text_that_a_person_changed_meanwhile_alone(metered, mo
     assert measure(metered, MEASURE_NOW, days_ahead=3) == 0 and metered.meter.calls() == 1
     hand.finish()
     assert b"slot: 42 seats" in hand.at_release and path.read_bytes() == hand.at_release     # nothing of 49 written
+
+
+NBSP, LS = "\u00a0", "\u2028"
+BOUNDARY_FILES = {                       # the frontmatter ends, for the reader of the post, where each of these says
+    "closing---nbsp": f"---\nstatus: queued\nslot: 2099-01-05\n---{NBSP}\nslot: 41 seats available\n\n---\n\nEnd.\n",
+    "opening---nbsp": f"---{NBSP}\nstatus: queued\nslot: 2099-01-05\n---\nslot: 41 seats available\n\n---\n\nEnd.\n",
+    "line separator": f"---\nstatus: queued\nslot: 2099-01-05{LS}---\nslot: 41 seats available\n\n---\n\nEnd.\n",
+}
+
+
+@pytest.mark.parametrize("name", BOUNDARY_FILES)
+def test_a_text_change_is_seen_wherever_the_reader_ends_the_frontmatter(name):
+    before = BOUNDARY_FILES[name].encode()
+    assert reschedule.without_slot_lines(before) != reschedule.without_slot_lines(before.replace(b"41", b"42"))
+    assert reschedule.without_slot_lines(before) == reschedule.without_slot_lines(before.replace(b"2099-01-05", b"2099-02-06"))
+
+
+def odd_boundaries(path, closing: str = "", opening: str = "") -> None:
+    raw = path.read_text(encoding="utf-8")
+    path.write_text(f"---{opening}\n" + raw[4:].replace("\n---\n", f"\n---{closing}\n", 1), encoding="utf-8")
+
+
+def test_measure_leaves_a_human_change_alone_when_the_closing_line_has_a_no_break_space(metered, monkeypatch):
+    path = measured_post(metered, meta={"measure_line": '"slot: {n} seats available"'}, body="slot: 41 seats available\n\n---\n\nOutro.")
+    odd_boundaries(path, closing=NBSP)
+    assert approve(metered) == 0
+    hand, real = Handover(metered, monkeypatch, ("slot: 41 seats", "slot: 42 seats")), measures.read_number
+
+    monkeypatch.setattr(measures, "read_number", lambda *a, **k: (lambda value: hand.arm() or value)(real(*a, **k)))
+    assert measure(metered, MEASURE_NOW, days_ahead=3) == 0
+    hand.finish()
+    assert b"slot: 42 seats" in hand.at_release and path.read_bytes() == hand.at_release
+
+
+def test_measure_writes_the_number_into_a_moved_slot_when_the_opening_line_has_a_no_break_space(metered, monkeypatch):
+    path = measured_post(metered)
+    odd_boundaries(path, opening=NBSP)
+    assert approve(metered) == 0
+    hand, real = Handover(metered, monkeypatch, MOVE_DAY), measures.read_number
+
+    monkeypatch.setattr(measures, "read_number", lambda *a, **k: (lambda value: hand.arm() or value)(real(*a, **k)))
+    assert measure(metered, MEASURE_NOW, days_ahead=3) == 0
+    hand.finish()
+    assert b"slot: 2026-09-25" in hand.at_release and "There are 49 items left." in queue.read_post(path).body
 
 
 SOMEONE_APPROVED = ("comment_status: scheduled", "comment_status: scheduled\napproved_by: Sam")
@@ -130,6 +174,23 @@ def test_a_value_that_is_named_like_a_command_is_not_the_command(tmp_path, capsy
 @pytest.mark.parametrize("argv", [["queue", "--bogus"], ["queue", "--bogus", "extra"], ["publish", "--json"], ["precheck", "--bogus"],
                                   ["--config", "queue", "approve"], ["nonsense"], ["--bogus", "queue"]])
 def test_every_other_argument_error_stays_the_plain_argparse_error(tmp_path, capsys, argv):
+    with pytest.raises(SystemExit) as stop:
+        cli.main(argv)
+    captured = capsys.readouterr()
+    assert stop.value.code == 2 and captured.out == "" and "error:" in captured.err
+
+
+def test_an_error_is_the_same_whatever_a_config_value_is_called(tmp_path, capsys):
+    for value in ("queue", str(Setup(tmp_path).config_path)):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(["--config", value, "--json", "queue", "--bogus"])
+        captured = capsys.readouterr()
+        assert stop.value.code == 2 and captured.out == "" and "error:" in captured.err
+
+
+@pytest.mark.parametrize("argv", [["--version=bad", "reschedule", "a.md", "--slot", "2099-01-05", "--time", "10:00"],
+                                  ["--version=bad", "queue", "--json"]])
+def test_an_error_before_argparse_has_chosen_a_command_is_the_plain_error(tmp_path, capsys, argv):
     with pytest.raises(SystemExit) as stop:
         cli.main(argv)
     captured = capsys.readouterr()

@@ -72,15 +72,17 @@ def margin_of(value: int | str) -> int:
 
 _SLOT_KEY = re.compile(r"(slot|slot_time)[ \t]*:(.*)$")
 _COMMENT = re.compile(r"[ \t]+#.*$")
-_SLOT_LINE = re.compile(rb"(slot|slot_time)[ \t]*:")
+_SLOT_LINE = re.compile(r"(slot|slot_time)[ \t]*:")
 
 
 def without_slot_lines(raw: bytes) -> bytes:
     """The file without its ``slot`` and ``slot_time`` lines in the frontmatter: what a ``reschedule`` does not
-    touch. A line of the text that starts with ``slot:`` is not one of them: a change there is a person at work."""
-    lines = raw.splitlines(keepends=True)
-    closing = next((i for i in range(1, len(lines)) if lines[i].strip() == b"---"), 0) if lines[:1] and lines[0].strip() == b"---" else 0
-    return b"".join(line for i, line in enumerate(lines) if not (0 < i < closing and _SLOT_LINE.match(line)))
+    touch. A line of the text that starts with ``slot:`` is not one of them: a change there is a person at work.
+    The frontmatter ends where ``frontmatter.closing_index`` says, as for the reader of the post."""
+    lines = raw.decode("utf-8", "surrogateescape").splitlines(keepends=True)
+    closing = frontmatter.closing_index(lines) or 0
+    kept = [line for i, line in enumerate(lines) if not (0 < i < closing and _SLOT_LINE.match(line))]
+    return "".join(kept).encode("utf-8", "surrogateescape")
 
 
 def single_line_problem(raw: str) -> str | None:
@@ -89,7 +91,7 @@ def single_line_problem(raw: str) -> str | None:
     lines = raw.splitlines()
     if not lines or lines[0].strip() != "---":
         return None
-    closing = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), len(lines))
+    closing = frontmatter.closing_index(lines) or len(lines)
     for i in range(1, closing):
         match = _SLOT_KEY.match(lines[i])
         if not match:

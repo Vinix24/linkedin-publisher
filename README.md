@@ -906,11 +906,14 @@ One JSON line on stdout, always: `{"status": ..., "file": ..., "slot": ..., "tim
 | 3 | `conflict`: the slot is not the expected one, nothing written |
 | 6 | `bezet`: another run held the write lock for the whole wait, nothing written. Run it again |
 
-Every argument error is one JSON line with `geweigerd` and exit 2 as well, a missing argument and a value that
-looks like an option (`--lock-wait -inf`, `--margin -5`) included. `queue --json` answers an argument error with
-`{"status": "error", "error": "..."}` and exit 2. This holds for `--json=true`, an abbreviation such as `--js`,
-and an unknown option after the command. The command is the one `argparse` chose, not a word in the arguments:
-`--config reschedule publish --bogus` is a `publish` error. The commands for a person keep the usage message.
+Every argument error is one JSON line with `geweigerd` and exit 2 as well, once `argparse` has chosen `reschedule`:
+a missing argument and a value that looks like an option (`--lock-wait -inf`, `--margin -5`) included.
+`queue --json` answers an argument error with `{"status": "error", "error": "..."}` and exit 2 once `argparse`
+has recognised `--json` after `queue`. This holds for `--json=true`, an abbreviation such as `--js`, and an
+unknown option after the command. What `argparse` decided counts, not a word in the arguments:
+`--config reschedule publish --bogus` is a `publish` error. An error that falls before `argparse` has chosen the
+command (`--version=bad reschedule ...`, an unknown main option before the command, `--json` before `queue`) is
+the plain `argparse` error, as are the commands for a person: the usage message.
 
 ## Precheck: look at the coming days
 

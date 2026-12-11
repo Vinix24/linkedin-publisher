@@ -38,10 +38,11 @@ def main() -> int:
                 change(Path(sys.argv[6]))
             note(log, f"{tag} in")
             if go:
-                while not go.exists():
+                while not go.exists() and not (release and release.exists()):     # a release also ends the wait for go
                     time.sleep(0.01)
-                change(Path(sys.argv[6]))
-                note(log, f"{tag} changed")
+                if go.exists():
+                    change(Path(sys.argv[6]))
+                    note(log, f"{tag} changed")
             while release and not release.exists():
                 time.sleep(0.01)
             if hold < 0:

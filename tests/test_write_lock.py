@@ -103,6 +103,18 @@ def test_a_wait_that_runs_out_gives_up_and_the_holder_is_left_alone(lock, tmp_pa
     assert first.wait(30) == 0
 
 
+def test_a_holder_that_still_waits_for_go_ends_on_the_release_signal_and_changes_nothing(lock, tmp_path):
+    post, held, release = tmp_path / "post.md", tmp_path / "held.log", tmp_path / "release"
+    post.write_bytes(b"slot: old\n")
+    holder = subprocess.Popen([sys.executable, str(WORKER), str(lock), str(held), "a", "0", "5",
+                               str(post), "old", "new", str(tmp_path / "go"), "--release", str(release)])
+    CLEANUPS.append(lambda: (release.touch(), holder.wait(15)))
+    wait_for(lambda: lines(held) == ["a in"])               # it holds the lock and waits for go
+    release.touch()                                         # the test ended before it armed the holder
+    assert holder.wait(15) == 0 and post.read_bytes() == b"slot: old\n" and lines(held) == ["a in", "a out"]
+    assert not is_held(lock)
+
+
 def test_a_holder_that_is_killed_frees_the_lock_at_once(lock, tmp_path):
     log = tmp_path / "killed.log"
     child = worker(lock, log, "child", -1, 5)

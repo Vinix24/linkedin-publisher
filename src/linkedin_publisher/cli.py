@@ -1107,24 +1107,29 @@ def days_ahead_arg(value: str) -> int:
 
 class Parser(argparse.ArgumentParser):
     """An argument error of a command that a program reads is one JSON line on stdout and exit 2, never the usage
-    text on stderr. The command is the one argparse chose: the subcommand action writes its name into the
-    namespace of the run before it parses the rest, so an option value such as ``--config reschedule`` is never
-    taken for a command, and an error that only the main parser meets (``unrecognized arguments``) knows it too."""
+    text on stderr. Both facts come from what argparse itself found: the command is the one the subcommand action
+    wrote into the namespace of the run, and ``--json`` is an option that a parser of ``queue`` recognised (in
+    any spelling argparse accepts). The promise starts when argparse has chosen ``reschedule`` or ``queue --json``:
+    an error before that (``--version=bad``, an unknown main option) is the plain argparse error."""
     state: argparse.Namespace | None = None         # on the main parser: the namespace of this run
     main_parser: Parser | None = None               # on a subcommand parser: the main parser
-    words: list[str] = []                           # on the main parser: the words of this run
+    json_recognised = False                         # on the main parser: a parser of this run recognised --json
 
     def parse_known_args(self, args=None, namespace=None):
         return super().parse_known_args(args, self.state if namespace is None else namespace)
 
+    def _parse_optional(self, arg_string):
+        found = super()._parse_optional(arg_string)
+        for match in ([found] if isinstance(found, tuple) else found or []):
+            if getattr(match[0], "machine_output", False):
+                (self.main_parser or self).json_recognised = True
+        return found
+
     def machine(self) -> str | None:
-        """``reschedule``, or ``queue`` given ``--json`` (also ``--json=x`` and the abbreviations argparse accepts)."""
+        """``reschedule``, or ``queue`` once ``--json`` was recognised."""
         root = self.main_parser or self
         command = getattr(root.state, "command", None)
-        after = root.words[root.words.index("queue") + 1:] if command == "queue" else []
-        if command == "reschedule" or any(re.fullmatch(r"--j(s(on?)?)?(=.*)?", word) for word in after[:after.index("--") if "--" in after else None]):
-            return command
-        return None
+        return command if command == "reschedule" or (command == "queue" and root.json_recognised) else None
 
     def error(self, message: str):
         kind = self.machine()
@@ -1135,14 +1140,11 @@ class Parser(argparse.ArgumentParser):
         self.exit(2)
 
 
-def build_parser(words: list[str] | None = None) -> argparse.ArgumentParser:
-    """``words`` are the arguments of this run: with the command that argparse chose they decide whether an
-    argument error is a JSON line."""
-    words = sys.argv[1:] if words is None else words
+def build_parser() -> argparse.ArgumentParser:
     parser = Parser(
         prog="linkedin-publisher",
         description="Queue LinkedIn posts as Markdown files and publish them. A person presses the button.")
-    parser.state, parser.words = argparse.Namespace(), words
+    parser.state = argparse.Namespace()
     parser.add_argument("--config", help=f"path to {DEFAULT_CONFIG_NAME} "
                                           "(default: $LINKEDIN_PUBLISHER_CONFIG or ./publisher.toml)")
     parser.add_argument("--version", action="version", version=__version__)
@@ -1180,7 +1182,7 @@ def build_parser(words: list[str] | None = None) -> argparse.ArgumentParser:
     qu = sub.add_parser("queue", help="list the queue, with the slot, state and approval of every post; "
                                       "only reads, never posts")
     qu.add_argument("--json", action="store_true", help="print one JSON document; an unreadable queue is an "
-                                                        "error object and exit 1")
+                                                        "error object and exit 1").machine_output = True
     res = sub.add_parser("reschedule", help="move the slot of one queued post; writes only slot and slot_time, "
                                             "takes the write lock; one JSON line, exit 0 to 6",
                          description="Move the slot of one queued post. One JSON line on stdout. Exit codes: 0 applied "
@@ -1269,7 +1271,7 @@ def add_lock_wait(command: argparse.ArgumentParser) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     words = sys.argv[1:] if argv is None else argv
-    args = build_parser(words).parse_args(words)
+    args = build_parser().parse_args(words)
     command = args.command or "due"
     if command == "reschedule" or (command == "queue" and args.json):
         return run_machine_command(args)
