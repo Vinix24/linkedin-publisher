@@ -662,12 +662,15 @@ folder (`.publisher.lock`, or `lock_file` under `[paths]`).
   comment after a post, `publish --comment-retry`, `comment` (also `--retry-unclear`) and, since 0.13.0,
   `reschedule`. A dry run, `--notify`, `--verify` and the commands that only read do not take it.
 - It is taken before the claim and before the token refresh. A run that has to wait has done nothing.
-  `approve` takes it as well, 6 being its exit code when the wait runs out.
-- `publish` reads the post it sends again once it has the lock. A different text (a new slot from `reschedule`,
+  `approve` takes it as well, 6 being its exit code when the wait runs out. So does `measure`, for the moment
+  it reads the file, judges it again and writes the number: the measure command itself runs without the lock.
+  When the wait runs out, `measure` writes nothing and exits with 6.
+- `publish` reads the post it sends again once it has the lock, and reads the clock again as well, with the
+  same function as at the start of the run (`datetime.now()`). A different text (a new slot from `reschedule`,
   a new approval) means it was chosen on another version: nothing is sent, no claim is taken, no token is
-  refreshed, the log says so and the exit code is 1. A queued post is also judged again against the clock read
-  after the lock: its `expires` day may have passed. The grace period is not, a wait does not strand a post.
-- `--lock-wait SECONDS` on `publish`, `comment`, `approve` and `reschedule` changes the wait: a finite number
+  refreshed, the log says so and the exit code is 1. A queued post is also judged again against that clock:
+  its `expires` day may have passed. The grace period is not, a wait does not strand a post.
+- `--lock-wait SECONDS` on `publish`, `comment`, `approve`, `measure` and `reschedule` changes the wait: a finite number
   from 0 to 3600. Anything else (`abc`, `nan`, `inf`, `-1`, `3601`) is a usage error with exit 2, for
   `reschedule` a JSON line with `geweigerd` and nothing written.
 - A run that does not get it tries again, within one budget of 300 seconds for the whole run (a scheduled
@@ -854,11 +857,11 @@ write lock. Without `--json` the queue is listed for a person.
 ```
 
 - `slot`: the moment `publish` treats the slot as reached, with the offset of that day, or `null` without a
-  usable slot. The slot is a wall time in one zone, the same one `publish` and `reschedule` use for "now": `[slots]
-  timezone` (an IANA name such as `Europe/Amsterdam`), else the `TZ` environment variable when it names an IANA
-  zone (the generated GitHub workflow sets it on a runner whose own zone is UTC), else the zone of
-  `/etc/localtime`, else UTC. A time the clock jumps over (spring) shows the end of the jump. A time that
-  happens twice (autumn) shows the first one.
+  usable slot. The slot is a wall time in the local time of the process, which is also what `publish` and
+  `reschedule` take for "now": exactly what `datetime.now()` gives, as in 0.12.0. `TZ` decides, and the zone of
+  the computer when `TZ` is not set, a POSIX value such as `UTC0` included. There is no zone setting of its own.
+  A time the clock jumps over (spring) shows the end of the jump. A time that happens twice (autumn) shows
+  the first one.
 - `status`: the latest outcome in the receipts, `null` when there is none. `frontmatter_status` is the `status`
   field of the file. `language` is always `null`. `approval`: `approved`, `missing`, `mismatch` or `external`.
   `claim`: a claim exists. `placed`: a `placed` receipt exists.
@@ -884,8 +887,8 @@ key and its post key.
 - It refuses, and writes nothing, when any claim names the file (under any text), when a `placed` receipt
   exists, when the new slot is not later than now plus the margin, and when the current slot is not later than
   now plus the margin, however long ago it was. `--margin MINUTES` is a whole number from 0 to 1440, default 30.
-- All times are compared as UTC moments, in the zone described under `queue`. A new slot that does not exist (the clock jumps over it) or happens
-  twice is refused. A `slot` or `slot_time` that is not one plain line (a block scalar, a continued value)
+- All times are compared as UTC moments, converted with the local rules of the process described under `queue`.
+  A new slot that does not exist (the clock jumps over it) or happens twice is refused. A `slot` or `slot_time` that is not one plain line (a block scalar, a continued value)
   is refused.
 - `--expect-slot` and `--expect-time` are a compare-and-swap: another day or time now is a `conflict`. When the
   post already has the new slot nothing is written and the answer is `toegepast`. That confirms the wanted
@@ -902,7 +905,9 @@ One JSON line on stdout, always: `{"status": ..., "file": ..., "slot": ..., "tim
 | 3 | `conflict`: the slot is not the expected one, nothing written |
 | 6 | `bezet`: another run held the write lock for the whole wait, nothing written. Run it again |
 
-A missing argument exits 2 without a JSON line.
+Every argument error is one JSON line with `geweigerd` and exit 2 as well, a missing argument and a value that
+looks like an option (`--lock-wait -inf`, `--margin -5`) included. `queue --json` answers an argument error with
+`{"status": "error", "error": "..."}` and exit 2. The commands for a person keep the usage message of `argparse`.
 
 ## Precheck: look at the coming days
 

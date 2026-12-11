@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import Setup, in_amsterdam
+from conftest import Setup
 from test_write_lock import is_held, lines, wait_for, worker
 
 from linkedin_publisher import approval, claims, cli, postqueue as queue, reschedule, writelock
@@ -309,8 +309,8 @@ def utc(*parts: int) -> dt.datetime:
     return dt.datetime(*parts, tzinfo=dt.UTC)
 
 
-def test_the_margin_counts_real_minutes_over_the_spring_jump(tmp_path):
-    setup = in_amsterdam(Setup(tmp_path))
+def test_the_margin_counts_real_minutes_over_the_spring_jump(tmp_path, amsterdam):
+    setup = Setup(tmp_path)
     path = make(setup, slot="2026-04-05", slot_time="10:00")
     before = path.read_bytes()
     # 01:50 CET is 00:50 UTC. 03:00 CEST is 01:00 UTC: ten minutes ahead, the wall clock says seventy.
@@ -324,19 +324,13 @@ def test_the_margin_counts_real_minutes_over_the_spring_jump(tmp_path):
 
 
 @pytest.mark.parametrize("day, clock, word", [("2026-03-29", "02:40", "does not exist"), ("2026-10-25", "02:45", "twice")])
-def test_a_new_slot_in_the_dst_gap_or_fold_is_refused(tmp_path, day, clock, word):
-    setup = in_amsterdam(Setup(tmp_path))
+def test_a_new_slot_in_the_dst_gap_or_fold_is_refused(tmp_path, amsterdam, day, clock, word):
+    setup = Setup(tmp_path)
     path = make(setup, slot="2026-11-05")
     before = path.read_bytes()
     outcome = reschedule.apply(setup.cfg, path, day, clock, now=utc(2026, 3, 1, 9), wait=0.3)
     assert outcome.status == "geweigerd" and word in outcome.reason and path.read_bytes() == before
     assert reschedule.apply(setup.cfg, path, day, "03:00", now=utc(2026, 3, 1, 9), wait=0.3).status == "toegepast"
-
-
-def test_a_timezone_that_does_not_exist_is_a_config_error(tmp_path):
-    setup = Setup(tmp_path)
-    with pytest.raises(ConfigError, match="timezone"):
-        in_amsterdam(setup, "Mars/Olympus")
 
 
 def test_a_claim_under_another_text_hash_blocks_without_a_measure_line(tmp_path):

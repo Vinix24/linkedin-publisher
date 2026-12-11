@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
-from conftest import Setup, in_amsterdam, snapshot
+from conftest import Setup, snapshot
 from test_write_lock import is_held
 
 from linkedin_publisher import approval, claims, postqueue as queue
@@ -167,10 +167,9 @@ def test_the_snapshot_helper_sees_a_change(tmp_path):
 
 def first_minute_publish_takes(setup: Setup, start: dt.datetime) -> dt.datetime:
     """Walk real minutes. At each one the wall clock of the zone is what ``publish`` is given as now."""
-    zone = queue.slot_zone(setup.cfg)
     for step in range(0, 240):
         moment = start + dt.timedelta(minutes=step)
-        ready, _ = queue.collect(setup.cfg, moment.astimezone(zone).replace(tzinfo=None))
+        ready, _ = queue.collect(setup.cfg, moment.astimezone().replace(tzinfo=None))
         if ready:
             return moment
     raise AssertionError("publish never takes the post")
@@ -183,8 +182,8 @@ def first_minute_publish_takes(setup: Setup, start: dt.datetime) -> dt.datetime:
     ("2026-10-25", "02:45", dt.datetime(2026, 10, 25, 0, 0, tzinfo=dt.UTC)),    # the hour that happens twice
     ("2026-10-25", "03:15", dt.datetime(2026, 10, 25, 0, 0, tzinfo=dt.UTC)),
 ])
-def test_the_json_slot_is_the_moment_publish_takes_the_post(tmp_path, capsys, day, clock, start):
-    setup = in_amsterdam(Setup(tmp_path))
+def test_the_json_slot_is_the_moment_publish_takes_the_post(tmp_path, capsys, amsterdam, day, clock, start):
+    setup = Setup(tmp_path)
     setup.post("a.md", {"slot": day, "slot_time": clock})
     code, doc = run_json(setup, capsys)
     shown = dt.datetime.fromisoformat(doc["posts"][0]["slot"])

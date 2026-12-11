@@ -10,10 +10,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from . import claims, frontmatter, littletext
-from .cloud import local_timezone
 from .config import TIME_RE, Config, parse_delay
 
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif")
@@ -185,45 +183,42 @@ def slot_datetime(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
     return dt.datetime.combine(day, dt.time(hour, minute))
 
 
-def slot_zone(cfg: Config) -> ZoneInfo:
-    """The one zone of every clock in the package: ``[slots] timezone``, else ``TZ`` from the environment when it
-    names an IANA zone (the cloud workflow sets it on a runner that has UTC in /etc/localtime), else the zone of
-    /etc/localtime, else UTC. ``publish``, ``queue --json`` and ``reschedule`` all take their "now" from it."""
-    if cfg.timezone:
-        return ZoneInfo(cfg.timezone)
-    try:
-        return ZoneInfo(os.environ.get("TZ", "").lstrip(":"))
-    except (ValueError, OSError, KeyError):         # empty, not a name, or a name this system does not have
-        return ZoneInfo(local_timezone())
+def wall_now() -> dt.datetime:
+    """Now as naive local time of this process, exactly ``datetime.now()`` as 0.12.0 read it: ``TZ`` and the
+    zone of the computer decide, a POSIX value such as ``UTC0`` included. The fold is kept. ``publish`` takes
+    its clock from here at the start of a run and again after it has the write lock."""
+    return dt.datetime.now()
 
 
-def wall_now(cfg: Config) -> dt.datetime:
-    """Now as naive wall time in ``slot_zone``, what ``publish`` compares a slot with. The fold is kept."""
-    return dt.datetime.now(slot_zone(cfg)).replace(tzinfo=None)
+def _local_moments(wall: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
+    """The UTC moment of a naive local time read as fold 0 and as fold 1, by the local rules of this process."""
+    wall = wall.replace(tzinfo=None)
+    return wall.replace(fold=0).astimezone(dt.UTC), wall.replace(fold=1).astimezone(dt.UTC)
 
 
-def wall_kind(wall: dt.datetime, zone: ZoneInfo) -> str:
-    """``ok``, ``gap`` (the wall time never occurs: the clock jumps over it) or ``fold`` (it occurs twice)."""
-    first = wall.replace(tzinfo=zone, fold=0)
-    second = wall.replace(tzinfo=zone, fold=1)
-    if first.utcoffset() != second.utcoffset():
-        return "fold" if second.astimezone(dt.UTC) > first.astimezone(dt.UTC) else "gap"
-    return "ok"
+def wall_kind(wall: dt.datetime) -> str:
+    """``ok``, ``gap`` (the local time never occurs: the clock jumps over it) or ``fold`` (it occurs twice),
+    by the local rules of this process, the ones ``datetime.now()`` follows."""
+    first, second = _local_moments(wall)
+    if first == second:
+        return "ok"
+    return "fold" if first.astimezone().replace(tzinfo=None) == wall.replace(tzinfo=None, fold=0) else "gap"
 
 
-def wall_instant(wall: dt.datetime, zone: ZoneInfo) -> dt.datetime:
+def wall_instant(wall: dt.datetime) -> dt.datetime:
     """The UTC moment a clock showing local time first reaches ``wall``, which is when ``publish`` (it compares
-    wall time) treats the slot as reached: the first of a time that happens twice, the end of a jump."""
-    wall = wall.replace(tzinfo=None)        # a fold=1 reading (the second 02:40) stays the second one
-    while wall_kind(wall, zone) == "gap":
+    wall time) treats the slot as reached: the first of a time that happens twice, the end of a jump. A fold=1
+    reading (the second 02:40) stays the second one."""
+    wall = wall.replace(tzinfo=None)
+    while wall_kind(wall) == "gap":
         wall += dt.timedelta(minutes=1)
-    return wall.replace(tzinfo=zone).astimezone(dt.UTC)
+    return wall.astimezone(dt.UTC)
 
 
 def slot_instant(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
     """``slot_datetime`` as an aware UTC moment, the one ``publish`` acts on. ``None`` without a usable slot."""
     wall = slot_datetime(meta, cfg)
-    return wall_instant(wall, slot_zone(cfg)) if wall else None
+    return wall_instant(wall) if wall else None
 
 
 def content_problem(post: Post, cfg: Config) -> str | None:

@@ -6,7 +6,6 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 CONFIG_ENV = "LINKEDIN_PUBLISHER_CONFIG"
@@ -80,7 +79,6 @@ class Config:
     notes_headings: tuple[str, ...] = ("Notes",)
     slot_times: dict[int, str] = field(default_factory=lambda: {i: "10:00" for i in range(7)})
     grace_minutes: int = 90
-    timezone: str = ""          # IANA name the slots are written in; empty: this computer's zone
     redirect_port: int = 8765
     api_version: str = "202606"
     config_path: Path | None = None
@@ -115,16 +113,6 @@ def find_config(explicit: str | None) -> Path | None:
         return Path(from_env).expanduser()
     local = Path.cwd() / DEFAULT_CONFIG_NAME
     return local if local.exists() else None
-
-
-def _timezone(value: object) -> str:
-    if value == "":
-        return ""
-    try:
-        ZoneInfo(str(value))
-    except (ZoneInfoNotFoundError, ValueError, OSError):
-        raise ConfigError(f"slots.timezone: '{value}' is not an IANA timezone, for instance Europe/Amsterdam") from None
-    return str(value)
 
 
 def _check_time(value: str, where: str) -> str:
@@ -350,7 +338,6 @@ def load_config(explicit: str | None = None) -> Config:
         notes_headings=tuple(headings),
         slot_times=slot_times,
         grace_minutes=int(slots.get("grace_minutes", 90)),
-        timezone=_timezone(slots.get("timezone", "")),
         redirect_port=int(data.get("auth", {}).get("redirect_port", 8765)),
         api_version=str(data.get("api", {}).get("version", "202606")),
         config_path=path.resolve() if path is not None else None,

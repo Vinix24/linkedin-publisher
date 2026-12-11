@@ -46,12 +46,22 @@ def write_post(cfg, name: str, meta: dict, body: str = "Hello world.") -> Path:
 WEDNESDAY_10 = dt.datetime(2026, 9, 23, 10, 0)
 
 
-def in_amsterdam(setup: "Setup", zone: str = "Europe/Amsterdam") -> "Setup":
-    """The same setup with ``[slots] timezone`` set, and the configuration loaded again."""
-    text = setup.config_path.read_text(encoding="utf-8")
-    setup.config_path.write_text(text.replace("grace_minutes = 90", f'grace_minutes = 90\ntimezone = "{zone}"'), encoding="utf-8")
-    setup.cfg = load_config(str(setup.config_path))
-    return setup
+@pytest.fixture
+def process_zone(monkeypatch):
+    """``process_zone("Asia/Kolkata")`` sets ``TZ`` and ``time.tzset()``: the local time every part of the package
+    counts in. The old zone is put back after the test."""
+    def use(name: str) -> None:
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+
+    yield use
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.fixture
+def amsterdam(process_zone) -> None:
+    process_zone("Europe/Amsterdam")
 
 
 # ------------------------------------------------------------------ shared helpers
