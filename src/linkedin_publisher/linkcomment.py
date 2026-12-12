@@ -37,7 +37,7 @@ def say(message: str) -> None:
 
 def run(cfg: Config, on: str, text: str | None, text_file: str | None, digest: str | None,
         reply_to: str | None = None, dry_run: bool = False, verify: bool = False, retry_unclear: bool = False,
-        fetch: links.Fetch | None = None) -> int:
+        fetch: links.Fetch | None = None, lock_wait: float | None = None) -> int:
     approved = (digest or "").strip().lower()
     out: dict[str, Any] = {"status": "refused", "comment_urn": None, "target": None, "digest": approved or None}
     try:
@@ -48,7 +48,7 @@ def run(cfg: Config, on: str, text: str | None, text_file: str | None, digest: s
             if not dry_run and not verify:
                 # Only one run writes to LinkedIn at a time. Before the link is followed, a claim is taken or a
                 # token is refreshed: a run that has to wait has done nothing yet.
-                held.enter_context(writelock.write_lock(cfg.lock_file))
+                held.enter_context(writelock.write_lock(cfg.lock_file, lock_wait))
             target = find_target(on, reply_to, None if dry_run else fetch or links.follow_redirect)
             out["target"] = target.urn
             if dry_run:

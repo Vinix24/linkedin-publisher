@@ -12,6 +12,7 @@ A run that does not get the lock tries again until ``WAIT_SECONDS`` have passed 
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ except ImportError:         # Windows has no flock; there the lock is not held a
     fcntl = None            # type: ignore[assignment]
 
 WAIT_SECONDS = 300.0
+MAX_WAIT_SECONDS = 3600.0
 POLL_SECONDS = 0.1
 
 
@@ -33,12 +35,26 @@ class Budget:
 
     def __init__(self, seconds: float | None = None):
         self.seconds = WAIT_SECONDS if seconds is None else seconds
+        if not math.isfinite(self.seconds) or self.seconds < 0:     # nan would make a wait that never ends
+            raise ValueError("the wait for the write lock must be a finite number of seconds, 0 or more")
         self.deadline: float | None = None
 
     def left(self) -> float:
         if self.deadline is None:
             self.deadline = time.monotonic() + self.seconds
         return self.deadline - time.monotonic()
+
+
+def wait_of(value: object) -> float:
+    """A wait given by a person or a caller (a number or its text) as seconds: finite, 0 to ``MAX_WAIT_SECONDS``.
+    Anything else raises ValueError."""
+    try:
+        seconds = float(value) if isinstance(value, (int, float, str)) and not isinstance(value, bool) else math.nan
+    except ValueError:
+        seconds = math.nan
+    if not 0 <= seconds <= MAX_WAIT_SECONDS:                # false for nan, inf and a negative number
+        raise ValueError(f"the wait for the write lock must be a number of seconds from 0 to {int(MAX_WAIT_SECONDS)}")
+    return seconds
 
 
 class LockBusy(Exception):

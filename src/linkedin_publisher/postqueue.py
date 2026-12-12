@@ -41,6 +41,7 @@ class Post:
     document: Path | None = None
     comment: str | None = None
     comment_path: Path | None = None
+    raw: str = ""             # the text of the file as it was read, to see under the lock whether it changed
 
 
 COMMENT_SUFFIX = ".comment.md"
@@ -97,7 +98,7 @@ def parse_post(md_path: Path, raw: str) -> Post:
                 fm_lines=fm_lines, image=find_image(md_path), video=find_video(md_path),
                 document=find_document(md_path),
                 comment=comment_path.read_text(encoding="utf-8").strip() if has_comment else None,
-                comment_path=comment_path if has_comment else None)
+                comment_path=comment_path if has_comment else None, raw=raw)
 
 
 @dataclass
@@ -182,6 +183,44 @@ def slot_datetime(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
     return dt.datetime.combine(day, dt.time(hour, minute))
 
 
+def wall_now() -> dt.datetime:
+    """Now as naive local time of this process, exactly ``datetime.now()`` as 0.12.0 read it: ``TZ`` and the
+    zone of the computer decide, a POSIX value such as ``UTC0`` included. The fold is kept. ``publish`` takes
+    its clock from here at the start of a run and again after it has the write lock."""
+    return dt.datetime.now()
+
+
+def _local_moments(wall: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
+    """The UTC moment of a naive local time read as fold 0 and as fold 1, by the local rules of this process."""
+    wall = wall.replace(tzinfo=None)
+    return wall.replace(fold=0).astimezone(dt.UTC), wall.replace(fold=1).astimezone(dt.UTC)
+
+
+def wall_kind(wall: dt.datetime) -> str:
+    """``ok``, ``gap`` (the local time never occurs: the clock jumps over it) or ``fold`` (it occurs twice),
+    by the local rules of this process, the ones ``datetime.now()`` follows."""
+    first, second = _local_moments(wall)
+    if first == second:
+        return "ok"
+    return "fold" if first.astimezone().replace(tzinfo=None) == wall.replace(tzinfo=None, fold=0) else "gap"
+
+
+def wall_instant(wall: dt.datetime) -> dt.datetime:
+    """The UTC moment a clock showing local time first reaches ``wall``, which is when ``publish`` (it compares
+    wall time) treats the slot as reached: the first of a time that happens twice, the end of a jump. A fold=1
+    reading (the second 02:40) stays the second one."""
+    wall = wall.replace(tzinfo=None)
+    while wall_kind(wall) == "gap":
+        wall += dt.timedelta(minutes=1)
+    return wall.astimezone(dt.UTC)
+
+
+def slot_instant(meta: dict[str, str], cfg: Config) -> dt.datetime | None:
+    """``slot_datetime`` as an aware UTC moment, the one ``publish`` acts on. ``None`` without a usable slot."""
+    wall = slot_datetime(meta, cfg)
+    return wall_instant(wall) if wall else None
+
+
 def content_problem(post: Post, cfg: Config) -> str | None:
     """Objections to the content itself, regardless of timing."""
     text = post_text(post.body, cfg.notes_headings)
@@ -264,6 +303,24 @@ def held_by_earlier_attempt(cfg: Config, post: Post) -> bool:
     return bool(post.meta.get(cfg.measure_line_field)) and claims.held_for_file(cfg, post.path.name)
 
 
+def window_problem(post: Post, cfg: Config, now: dt.datetime) -> tuple[str, bool] | None:
+    """Why a post with ``post.due`` is not to be posted at ``now`` (wall time): (reason, stranded), or None."""
+    expires = post.meta.get(cfg.expires_key)
+    if expires:
+        try:
+            if dt.date.fromisoformat(expires) < now.date():
+                return f"{cfg.expires_key} {expires} has passed", False
+        except ValueError:
+            pass
+    due = post.due
+    if due > now:
+        return f"scheduled for {due:%Y-%m-%d %H:%M}", False
+    if now - due > dt.timedelta(minutes=cfg.grace_minutes):
+        return (f"slot {due:%Y-%m-%d %H:%M} is more than {cfg.grace_minutes} "
+                "minutes ago, not posting late"), True
+    return None
+
+
 def collect(cfg: Config, now: dt.datetime) -> tuple[list[Post], list[Post]]:
     """Return (ready to post, skipped with a reason)."""
     ready: list[Post] = []
@@ -317,24 +374,9 @@ def collect(cfg: Config, now: dt.datetime) -> tuple[list[Post], list[Post]]:
             continue
         post.due = due
 
-        expires = post.meta.get(cfg.expires_key)
-        if expires:
-            try:
-                if dt.date.fromisoformat(expires) < now.date():
-                    post.reason = f"{cfg.expires_key} {expires} has passed"
-                    skipped.append(post)
-                    continue
-            except ValueError:
-                pass
-
-        if due > now:
-            post.reason = f"scheduled for {due:%Y-%m-%d %H:%M}"
-            skipped.append(post)
-            continue
-        if now - due > dt.timedelta(minutes=cfg.grace_minutes):
-            post.stranded = True
-            post.reason = (f"slot {due:%Y-%m-%d %H:%M} is more than {cfg.grace_minutes} "
-                           "minutes ago, not posting late")
+        window = window_problem(post, cfg, now)
+        if window:
+            post.reason, post.stranded = window
             skipped.append(post)
             continue
 

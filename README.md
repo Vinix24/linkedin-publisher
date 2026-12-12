@@ -94,7 +94,8 @@ linkedin-publisher init
 ```
 
 `init` creates `publisher.toml`, an empty `.env`, a `.gitignore`, a `queue/` folder with an
-example post and an empty `published/` folder. It never overwrites a file that exists.
+example post and an empty `published/` folder. It never overwrites a file that exists: each file is created
+in one step that fails when the file is there, so two `init` runs at once leave it byte for byte as it is.
 
 ## Set up LinkedIn
 
@@ -616,7 +617,9 @@ format, the alt text, the title, and the bytes of the image, video or PDF. Chang
 those and the approval stops counting. Change the slot, the status or any other field and it
 keeps counting. Writing the three fields does not change the key. Running `approve` again
 overwrites all three. `approve` refuses a post that has a content problem, or that a receipt
-shows as already posted, and `--by` has no default.
+shows as already posted, and `--by` has no default. It reads, checks and replaces the file under the write lock
+(see *One writer at a time*), so a `reschedule` cannot be undone by it, and it waits as long as `publish` does.
+When another run holds the lock for the whole wait, nothing is written and the exit code is 6.
 
 With `required = true`, a scheduled `publish --post` looks at every due post before it sends
 anything:
@@ -657,9 +660,20 @@ LinkedIn at any moment. Since 0.12.0 that is a real lock: an exclusive `flock` o
 folder (`.publisher.lock`, or `lock_file` under `[paths]`).
 
 - It is taken by every run that writes: `publish --post` (a scheduled run, `--file`, `--retry`), the first
-  comment after a post, `publish --comment-retry`, and `comment` (also `--retry-unclear`). A dry run,
-  `--notify`, `--verify` and the commands that only read do not take it.
+  comment after a post, `publish --comment-retry`, `comment` (also `--retry-unclear`) and, since 0.13.0,
+  `reschedule`. A dry run, `--notify`, `--verify` and the commands that only read do not take it.
 - It is taken before the claim and before the token refresh. A run that has to wait has done nothing.
+  `approve` takes it as well, 6 being its exit code when the wait runs out. So does `measure`, for the moment
+  it reads the file, judges it again and writes the number: the measure command itself runs without the lock.
+  When the wait runs out, `measure` writes nothing and exits with 6.
+- `publish` reads the post it sends again once it has the lock, and reads the clock again as well, with the
+  same function as at the start of the run (`datetime.now()`). A different text (a new slot from `reschedule`,
+  a new approval) means it was chosen on another version: nothing is sent, no claim is taken, no token is
+  refreshed, the log says so and the exit code is 1. A queued post is also judged again against that clock:
+  its `expires` day may have passed. The grace period is not, a wait does not strand a post.
+- `--lock-wait SECONDS` on `publish`, `comment`, `approve`, `measure` and `reschedule` changes the wait: a finite number
+  from 0 to 3600. Anything else (`abc`, `nan`, `inf`, `-1`, `3601`) is a usage error with exit 2, for
+  `reschedule` a JSON line with `geweigerd` and nothing written.
 - A run that does not get it tries again, within one budget of 300 seconds for the whole run (a scheduled
   `publish --post` that takes the lock for a due comment and then for the post does not wait twice). After
   that `publish` logs one line and exits with 1, and `comment` prints `{"status": "busy", ...}` and exits
@@ -821,6 +835,85 @@ checks without asking them. Checks are not part of the approval key. How long a 
 [checks]
 timeout_seconds = 15   # default 15
 ```
+
+## The queue as data, and moving a slot
+
+Two commands for a program that mirrors the planning. The Markdown files stay the source: the program reads
+them through `queue --json` and changes a slot through `reschedule`. Both are new in 0.13.0.
+
+### `queue`
+
+```bash
+linkedin-publisher queue --json
+```
+
+`queue --json` prints one JSON document and only reads: no network call, no alert, no receipt, no claim, no
+write lock. Without `--json` the queue is listed for a person.
+
+```
+{"schema": 1, "generated_at": "2026-12-10T09:00:00+01:00", "posts": [
+  {"file": "/home/me/queue/2026-12-22-example.md", "post_key": "9f2c...", "slot": "2026-12-22T14:30:00+01:00",
+   "status": null, "frontmatter_status": "queued", "language": null, "approval": "approved",
+   "claim": false, "placed": false}]}
+```
+
+- `slot`: the moment `publish` treats the slot as reached, with the offset of that day, or `null` without a
+  usable slot. The slot is a wall time in the local time of the process, which is also what `publish` and
+  `reschedule` take for "now": exactly what `datetime.now()` gives, as in 0.12.0. `TZ` decides, and the zone of
+  the computer when `TZ` is not set, a POSIX value such as `UTC0` included. There is no zone setting of its own.
+  A time the clock jumps over (spring) shows the end of the jump. A time that happens twice (autumn) shows
+  the first one.
+- `status`: the latest outcome in the receipts, `null` when there is none. `frontmatter_status` is the `status`
+  field of the file. `language` is always `null`. `approval`: `approved`, `missing`, `mismatch` or `external`.
+  `claim`: a claim exists. `placed`: a `placed` receipt exists.
+
+Any failure is `{"status": "error", "error": "..."}` and exit 1, never a shorter list. It names the kind of
+problem, never the content of a post or a token.
+
+### `reschedule`
+
+```bash
+linkedin-publisher reschedule queue/2026-12-20-example.md --slot 2026-12-22 --time 14:30 \
+  --expect-slot 2026-12-20 --expect-time 10:00
+```
+
+The file is a path, or a name relative to the current folder or the folder of the configuration. It writes the
+lines `slot` and `slot_time` and no other byte: not other fields, not other comments, not the line endings, not
+the body. A comment behind the old `slot` or `slot_time` goes with the value. A moved post keeps its approval
+key and its post key.
+
+- It takes the write lock first (see *One writer at a time*) and waits as long as `publish` does.
+  `--lock-wait SECONDS` changes the wait (0 to 3600). "Now" is read after the lock is taken, so a long wait
+  cannot make the margin shorter than it says.
+- It refuses, and writes nothing, when any claim names the file (under any text), when a `placed` receipt
+  exists, when the new slot is not later than now plus the margin, and when the current slot is not later than
+  now plus the margin, however long ago it was. `--margin MINUTES` is a whole number from 0 to 1440, default 30.
+- All times are compared as UTC moments, converted with the local rules of the process described under `queue`.
+  A new slot that does not exist (the clock jumps over it) or happens twice is refused. A `slot` or `slot_time` that is not one plain line (a block scalar, a continued value)
+  is refused.
+- `--expect-slot` and `--expect-time` are a compare-and-swap: another day or time now is a `conflict`. When the
+  post already has the new slot nothing is written and the answer is `toegepast`. That confirms the wanted
+  state and nothing else: `placed` and `claim` in the same line say whether the post is still movable.
+
+One JSON line on stdout, always: `{"status": ..., "file": ..., "slot": ..., "time": ..., "current_slot": ...,
+"placed": ..., "claim": ..., "reason": ...}`. `status` is `toegepast`, `geweigerd`, `conflict`, `bezet` or `error`.
+
+| Code | Meaning |
+|---|---|
+| 0 | `toegepast`: the slot was written, or was already the new one |
+| 1 | `error`: a configuration, queue, receipt or file problem |
+| 2 | `geweigerd`: refused, nothing written. The reason says why |
+| 3 | `conflict`: the slot is not the expected one, nothing written |
+| 6 | `bezet`: another run held the write lock for the whole wait, nothing written. Run it again |
+
+Every argument error is one JSON line with `geweigerd` and exit 2 as well, once `argparse` has chosen `reschedule`:
+a missing argument and a value that looks like an option (`--lock-wait -inf`, `--margin -5`) included.
+`queue --json` answers an argument error with `{"status": "error", "error": "..."}` and exit 2 once `argparse`
+has recognised `--json` after `queue`. This holds for `--json=true`, an abbreviation such as `--js`, and an
+unknown option after the command. What `argparse` decided counts, not a word in the arguments:
+`--config reschedule publish --bogus` is a `publish` error. An error that falls before `argparse` has chosen the
+command (`--version=bad reschedule ...`, `--json` before `queue`) is the plain `argparse` error, as are the commands
+for a person. An unknown option is kept and reported once the command is chosen, wherever it stands: `--bogus queue --json` is JSON.
 
 ## Precheck: look at the coming days
 

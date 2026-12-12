@@ -20,16 +20,22 @@ BLOCK_RE = re.compile(r"^[|>][+-]?[0-9]?$")
 COMMENT_RE = re.compile(r"[ \t]+#.*$")
 
 
+def closing_index(lines: list[str]) -> int | None:
+    """The index of the line that closes the frontmatter of ``lines`` (``str.splitlines``, with or without line
+    endings), or None when there is no frontmatter or it is never closed. The one place that decides where the
+    frontmatter ends: the reader, the writers and the comparison of a measure all use it."""
+    if not lines or lines[0].strip() != "---":
+        return None
+    return next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+
+
 def split(raw: str) -> tuple[list[str], str]:
     """Return (frontmatter lines, body). No frontmatter means ([], raw)."""
     lines = raw.splitlines()
-    if not lines or lines[0].strip() != "---":
+    index = closing_index(lines)
+    if index is None:
         return [], raw
-    for index in range(1, len(lines)):
-        if lines[index].strip() == "---":
-            body = "\n".join(lines[index + 1:])
-            return lines[1:index], body.lstrip("\n")
-    return [], raw
+    return lines[1:index], "\n".join(lines[index + 1:]).lstrip("\n")
 
 
 def _scalar(value: str) -> str:
@@ -83,7 +89,7 @@ def set_fields(raw: str, values: dict[str, str]) -> str:
     lines = raw.splitlines(keepends=True)
     if not lines or lines[0].strip() != "---":
         raise ValueError("the file has no frontmatter")
-    closing = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    closing = closing_index(lines)
     if closing is None:
         raise ValueError("the frontmatter is never closed")
     eol = _eol(lines[0])

@@ -5,18 +5,20 @@ import argparse
 import contextlib
 import datetime as dt
 import json
+import os
 import platform
+import re
 import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import requests
 
 from . import (__version__, api, approval, checks, claims, cloud, dma, firstcomment, linkcomment, littletext,
-               measures, precheck, postqueue as queue, schedule, templates, writelock)
+               measures, precheck, postqueue as queue, queuelist, reschedule, schedule, templates, writelock)
 from .config import DEFAULT_CONFIG_NAME, Config, ConfigError, load_config
 
 TOKEN_WARN_DAYS = 7
@@ -121,11 +123,12 @@ def cmd_init(target: Path, github: bool = False, tz_name: str | None = None) -> 
     for name, content in files:
         path = target / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
+        try:        # exclusive: a file that is there, or appears meanwhile, is never overwritten
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if name == ".env" else 0o666)
+        except FileExistsError:
             continue
-        path.write_text(content, encoding="utf-8")
-        if name == ".env":
-            path.chmod(0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as fh:
+            fh.write(content)
         created.append(name)
     (target / "published").mkdir(exist_ok=True)
     print(f"Initialized {target}")
@@ -306,16 +309,25 @@ def refuse_comment_file(path: Path) -> None:
                                  f"post: {path.name[:-len(queue.COMMENT_SUFFIX)]}.md")
 
 
-def cmd_approve(cfg: Config, path: Path, by: str) -> None:
+def cmd_approve(cfg: Config, path: Path, by: str, lock_wait: float | None = None) -> int:
+    """Read, check and replace the file under the write lock, so a ``reschedule`` or a ``publish`` cannot slip
+    between. Returns 6 when another run held the lock for the whole wait: nothing is written."""
     refuse_comment_file(path)
     if not path.exists():
         raise api.PublisherError(f"{path} does not exist.")
-    key = approval.approve(cfg, path, by)
+    try:
+        with writelock.write_lock(cfg.lock_file, lock_wait):
+            key = approval.approve(cfg, path, by)
+    except writelock.LockBusy as exc:
+        print(f"ERROR: another run holds the write lock ({int(exc.seconds)} s of waiting). Nothing was written.",
+              file=sys.stderr)
+        return 6
     print(f"Approved {path.name} as {by.strip()}.")
     print(f"  key {key[:12]}, over the text, format, alt text, title, media and page as they are now.")
     print("  Change any of those and the approval no longer counts. Changing the slot does not.")
     if measures.line_of(queue.read_post(path), cfg):
         print("  The measured number in the measure line is not part of the key. Nothing else in the post may change.")
+    return 0
 
 
 def resolve_file(cfg: Config, raw: str) -> Path:
@@ -592,19 +604,39 @@ def log_busy(log, exc: writelock.LockBusy) -> None:
     log(f"Another run holds the write lock ({int(exc.seconds)} s of waiting). Nothing was sent. Stopping.")
 
 
+def changed_under_lock(cfg: Config, post: queue.Post, queued: bool, now: dt.datetime) -> str | None:
+    """Why the post chosen before the lock is not the one to send now, or None. The file is read again under the
+    lock: a different text (a new slot from ``reschedule``, a new approval) means the choice was made on another
+    version. A queued post is also judged again against ``now``, a clock that ran on while the lock was awaited. The
+    grace period is not: it was judged when the post was chosen, and a wait for the lock does not strand it."""
+    try:
+        fresh = post.path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        fresh = None
+    if fresh != post.raw:
+        return f"{post.path.name} changed or disappeared after it was chosen."
+    problem = queue.window_problem(post, cfg, now) if queued else None
+    return f"{post.path.name} is no longer to be posted: {problem[0]}." if problem and not problem[1] else None
+
+
 REQUIRE_APPROVAL_TITLE = "LinkedIn publish stopped: approval is not required"
 REQUIRE_APPROVAL_MESSAGE = ("--require-approval was given, but [approval] required is not true in the configuration, "
                             "so nothing was sent. Set required = true under [approval].")
 
 
 def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, retry: bool = False,
-                require_approval: bool = False, comment_retry: bool = False) -> int:
+                require_approval: bool = False, comment_retry: bool = False, lock_wait: float | None = None,
+                clock: Callable[[], dt.datetime] | None = None) -> int:
     """mode: dry (show) | notify (signal, never post) | post (post for real).
 
     ``require_approval`` is for a job nobody watches. ``[approval] required`` is off by default, and a
     run under a configuration without it posts everything that is due. With the flag such a run stops
     first, in every mode, before it writes or reads anything: no heartbeat, no log, no queue, no
     receipt. The person hears about it through ``alert``, once per run.
+
+    ``clock`` is where ``now`` came from (``queue.wall_now`` for ``main``). After the write lock is taken it is read
+    again: the wait for the lock may have crossed midnight or a change of the clock, and what counts is the time
+    at which the post is sent. Without a ``clock`` the given ``now`` stands.
 
     Returns 0, 1 for a run that could not do its work, or 3 when it found something new to
     report (a missed slot, a claim without an outcome, a post that needs approval, a page post the
@@ -613,7 +645,7 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
         alert(cfg, REQUIRE_APPROVAL_TITLE, REQUIRE_APPROVAL_MESSAGE)
         raise api.PublisherError(REQUIRE_APPROVAL_MESSAGE)
     log = make_log(cfg)
-    budget = writelock.Budget()      # one wait for the whole run, however many times it takes the lock
+    budget = writelock.Budget(lock_wait)      # one wait for the whole run, however many times it takes the lock
     if only is not None:
         refuse_comment_file(only)
     if comment_retry:
@@ -720,6 +752,11 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
     with write_lock_or_stop(cfg, log, budget) as held:
         if not held:
             return 1
+        now = clock() if clock else now
+        moved = changed_under_lock(cfg, post, only is None, now)
+        if moved:
+            log(f"{moved} Nothing was sent. Stopping.")
+            return 1
         # The receipts read earlier are a check, and two runs can pass them together. The claim is the
         # step only one of them gets. It comes before the first call to LinkedIn, the token refresh included.
         key = queue.post_key(post, cfg)
@@ -787,13 +824,17 @@ def cmd_publish(cfg: Config, now: dt.datetime, mode: str, only: Path | None, ret
 
 # ---------------------------------------------------------------------- measure
 
-def cmd_measure(cfg: Config, now: dt.datetime, days_ahead: int) -> int:
+def cmd_measure(cfg: Config, now: dt.datetime, days_ahead: int, clock: Callable[[], dt.datetime] | None = None,
+                lock_wait: float | None = None) -> int:
     """Update the measured number of every queued post whose slot is today or within ``days_ahead``
     days. It never posts. A post is left alone once its slot has been reached or anything has
     been tried with its text (see measures.refusal). A measure that fails leaves the number as
-    it is: the post goes out with the last number it had, and a person is told once.
-    Returns 3 when there was something new to report."""
+    it is: the post goes out with the last number it had, and a person is told once. The command runs
+    without the write lock; the file is read, judged again and replaced under it, with a clock read then
+    (``clock``, else ``now`` plus the time that has passed). Returns 3 when there was something new to
+    report, or 6 when another run held the write lock for the whole wait: nothing is written."""
     log = make_log(cfg)
+    budget = writelock.Budget(lock_wait)
     try:
         paths = queue.queue_files(cfg)
     except queue.QueueUnreadable as exc:
@@ -802,12 +843,19 @@ def cmd_measure(cfg: Config, now: dt.datetime, days_ahead: int) -> int:
         raise
     last = now.date() + dt.timedelta(days=days_ahead)
     noted = queue.load_notes(cfg, "measure-failed")
-    reported = sum(measure_post(cfg, path, now, last, noted, log) for path in paths)
+    reported = 0
+    try:
+        for path in paths:
+            reported += measure_post(cfg, path, now, last, noted, log, clock, budget)
+    except writelock.LockBusy as exc:
+        log_busy(log, exc)
+        return 6
     return 3 if reported else 0
 
 
-def measure_post(cfg: Config, path: Path, now: dt.datetime, last: dt.date, noted: set, log) -> int:
-    """Returns 1 when this post produced a failure that was reported, otherwise 0."""
+def measure_post(cfg: Config, path: Path, now: dt.datetime, last: dt.date, noted: set, log,
+                 clock: Callable[[], dt.datetime] | None = None, budget: writelock.Budget | None = None) -> int:
+    """Returns 1 when this post produced a failure that was reported, otherwise 0. Raises ``writelock.LockBusy``."""
     try:
         original = path.read_bytes()
         raw = original.decode("utf-8")
@@ -850,11 +898,45 @@ def measure_post(cfg: Config, path: Path, now: dt.datetime, last: dt.date, noted
     except measures.MeasureFailed as exc:
         return report_measure_failure(cfg, post, key, slot, current, exc.ref, exc.detail, noted, log)
 
-    # The command may have taken a while, and the world did not wait: ask again before writing.
-    why = measures.refusal(cfg, post, slot, now + dt.timedelta(seconds=time.monotonic() - started))
+    with writelock.write_lock(cfg.lock_file, budget=budget or writelock.Budget()):
+        return write_measured(cfg, path, name, digits, now, last, noted, log, original,
+                              clock() if clock else now + dt.timedelta(seconds=time.monotonic() - started))
+
+
+def write_measured(cfg: Config, path: Path, name: str, digits: str, now: dt.datetime, last: dt.date, noted: set,
+                   log, seen: bytes, moment: dt.datetime) -> int:
+    """Under the write lock: the command has run and the world did not wait, so the file is read again and
+    everything is judged again on what it holds now. A ``reschedule`` may have moved the slot meanwhile: the
+    number is written into that version. Any other change is a person at work and wins: nothing is written."""
+    try:
+        original = path.read_bytes()
+        raw = original.decode("utf-8")
+        post = queue.parse_post(path, raw)
+    except (OSError, UnicodeDecodeError) as exc:
+        log(f"Not writing the number of {path.name}: cannot read the file: {exc}. The post keeps its number.")
+        return 0
+    slot = queue.slot_datetime(post.meta, cfg)
+    if reschedule.without_slot_lines(original) != reschedule.without_slot_lines(seen) \
+            or post.meta.get("status") != cfg.ready_status or slot is None or not now.date() <= slot.date() <= last:
+        log(f"Not writing the number of {path.name}: the post changed while the number was read. "
+            "The post keeps its number.")
+        return 0
+    why = measures.refusal(cfg, post, slot, moment)
     if why:
         log(f"Not writing the number of {path.name}: {why}. The post keeps its number.")
         return 0
+    key, current = queue.post_key(post, cfg), None
+    try:
+        line = measures.line_of(post, cfg)
+        if line is None:
+            raise measures.MeasureFailed("no-measure-line",
+                                         f"the post names a measure but has no {cfg.measure_line_field}")
+        found = line.find(queue.post_text(post.body, cfg.notes_headings))
+        current = found.group(1)
+    except measures.MeasureLineError as exc:
+        return report_measure_failure(cfg, post, key, slot, current, exc.ref, str(exc), noted, log)
+    except measures.MeasureFailed as exc:
+        return report_measure_failure(cfg, post, key, slot, current, exc.ref, exc.detail, noted, log)
     if digits == current:
         log(f"{path.name}: the number is still {current}.")
         return 0
@@ -880,6 +962,47 @@ def report_measure_failure(cfg: Config, post, key: str, slot: dt.datetime, curre
     noted.add((key, ref))
     queue.write_receipt(cfg, "measure-failed", post, ref=ref, error=detail)
     alert(cfg, "LinkedIn post: number not updated", message)
+    return 1
+
+
+# --------------------------------------------------------------------- queue, reschedule
+
+def cmd_queue(cfg: Config, as_json: bool) -> int:
+    """The queue as data. Reads only: no network, no alert, no receipt, no lock."""
+    doc = queuelist.document(cfg)
+    if as_json:
+        print(json.dumps(doc, indent=2))
+    else:
+        for entry in doc["posts"]:
+            print(queuelist.describe(entry))
+        if not doc["posts"]:
+            print(f"No posts in {cfg.queue_dir}.")
+    return 0
+
+
+def cmd_reschedule(cfg: Config, args: argparse.Namespace) -> int:
+    """Move the slot of one post. One JSON line on stdout; the exit code follows the outcome."""
+    outcome = reschedule.apply(cfg, resolve_file(cfg, args.file), args.slot, args.time,
+                               expect_slot=args.expect_slot, expect_time=args.expect_time,
+                               margin=args.margin, wait=args.lock_wait)
+    print(json.dumps(outcome.line()))
+    return outcome.exit_code
+
+
+def run_machine_command(args: argparse.Namespace) -> int:
+    """``queue --json`` and ``reschedule`` are read by a program: whatever goes wrong, stdout holds one JSON object
+    and the exit code is 1. An unexpected error names its kind, never the content of a file."""
+    try:
+        cfg = load_config(args.config)
+        return cmd_queue(cfg, True) if args.command == "queue" else cmd_reschedule(cfg, args)
+    except (ConfigError, api.PublisherError, queue.QueueUnreadable, queuelist.QueueListError, OSError) as exc:
+        message = str(exc)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: a file of the configuration, the queue or the receipts cannot be read"
+    if args.command == "queue":
+        print(json.dumps({"status": "error", "error": message}))
+    else:
+        print(json.dumps(reschedule.Outcome(reschedule.ERROR, message, Path(args.file).name).line()))
     return 1
 
 
@@ -982,10 +1105,46 @@ def days_ahead_arg(value: str) -> int:
     return number
 
 
+class Parser(argparse.ArgumentParser):
+    """An argument error of a command that a program reads is one JSON line on stdout and exit 2, never the usage
+    text on stderr. Both facts come from what argparse itself found: the command is the one the subcommand action
+    wrote into the namespace of the run, and ``--json`` is an option that a parser of ``queue`` recognised (in
+    any spelling argparse accepts). The promise starts when argparse has chosen ``reschedule`` or ``queue --json``:
+    an error argparse reports before that (``--version=bad``) is plain; an unknown option, even before the command, is not."""
+    state: argparse.Namespace | None = None         # on the main parser: the namespace of this run
+    main_parser: Parser | None = None               # on a subcommand parser: the main parser
+    json_recognised = False                         # on the main parser: a parser of this run recognised --json
+
+    def parse_known_args(self, args=None, namespace=None):
+        return super().parse_known_args(args, self.state if namespace is None else namespace)
+
+    def _parse_optional(self, arg_string):
+        found = super()._parse_optional(arg_string)
+        for match in ([found] if isinstance(found, tuple) else found or []):
+            if getattr(match[0], "machine_output", False):
+                (self.main_parser or self).json_recognised = True
+        return found
+
+    def machine(self) -> str | None:
+        """``reschedule``, or ``queue`` once ``--json`` was recognised."""
+        root = self.main_parser or self
+        command = getattr(root.state, "command", None)
+        return command if command == "reschedule" or (command == "queue" and root.json_recognised) else None
+
+    def error(self, message: str):
+        kind = self.machine()
+        if kind is None:
+            super().error(message)
+        print(json.dumps(reschedule.Outcome(reschedule.REFUSED, message).line() if kind == "reschedule"
+                         else {"status": "error", "error": message}))
+        self.exit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="linkedin-publisher",
         description="Queue LinkedIn posts as Markdown files and publish them. A person presses the button.")
+    parser.state = argparse.Namespace()
     parser.add_argument("--config", help=f"path to {DEFAULT_CONFIG_NAME} "
                                           "(default: $LINKEDIN_PUBLISHER_CONFIG or ./publisher.toml)")
     parser.add_argument("--version", action="version", version=__version__)
@@ -1020,14 +1179,40 @@ def build_parser() -> argparse.ArgumentParser:
     sch.add_argument("action", choices=["install", "remove", "show"])
     sch.add_argument("--auto", action="store_true",
                      help="post automatically when due, instead of only notifying")
+    qu = sub.add_parser("queue", help="list the queue, with the slot, state and approval of every post; "
+                                      "only reads, never posts")
+    qu.add_argument("--json", action="store_true", help="print one JSON document; an unreadable queue is an "
+                                                        "error object and exit 1").machine_output = True
+    res = sub.add_parser("reschedule", help="move the slot of one queued post; writes only slot and slot_time, "
+                                            "takes the write lock; one JSON line, exit 0 to 6",
+                         description="Move the slot of one queued post. One JSON line on stdout. Exit codes: 0 applied "
+                                     "(also when the slot was already there: that confirms the wanted state only, "
+                                     "placed and claim in the JSON say whether the post is still movable), 1 error, "
+                                     "2 refused (nothing written), 3 conflict (not the expected slot), "
+                                     "6 busy (the write lock was held, nothing written).")
+    res.add_argument("file", help="the post, as a path (a bare name is looked up in the current folder, then in the "
+                                  "folder of the configuration)")
+    res.add_argument("--slot", required=True, metavar="YYYY-MM-DD", help="the new day")
+    res.add_argument("--time", required=True, metavar="HH:MM", help="the new time")
+    res.add_argument("--expect-slot", metavar="YYYY-MM-DD", help="refuse with 'conflict' unless the post now has this day")
+    res.add_argument("--expect-time", metavar="HH:MM", help="refuse with 'conflict' unless the post now has this time")
+    res.add_argument("--margin", default=str(reschedule.DEFAULT_MARGIN_MINUTES), metavar="MINUTES",
+                     help="the new slot and the current slot must both be later than now plus this, a whole "
+                          f"number from 0 to {reschedule.MAX_MARGIN_MINUTES} "
+                          f"(default {reschedule.DEFAULT_MARGIN_MINUTES}); anything else is refused")
+    res.add_argument("--lock-wait", metavar="SECONDS",
+                     help=f"how long to wait for the write lock: a number from 0 to {int(writelock.MAX_WAIT_SECONDS)} "
+                          f"(default {int(writelock.WAIT_SECONDS)}, as publish); anything else is refused")
     sub.add_parser("due", help="show what is due and why other posts are skipped")
     appr = sub.add_parser("approve", help="record that a person approved this exact version of a post")
     appr.add_argument("--file", required=True, help="the post to approve")
     appr.add_argument("--by", required=True, help="who approves it; written into the file")
+    add_lock_wait(appr)
     sub.add_parser("check", help="dry run over the whole queue, no network")
     meas = sub.add_parser("measure", help="update the measured number in queued posts, never posts")
     meas.add_argument("--days-ahead", type=days_ahead_arg, default=1, metavar="N",
                       help="posts with a slot today up to N days from now (default 1)")
+    add_lock_wait(meas)
     pre = sub.add_parser("precheck", help="report what would stop the posts of the coming days, "
                                           "never posts and never edits")
     pre.add_argument("--days-ahead", type=days_ahead_arg, default=1, metavar="N",
@@ -1041,6 +1226,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="for a job nobody watches: stop with an error and a notification, and send nothing, "
                           "unless [approval] required = true in the configuration")
     pub.add_argument("--file", help="post this file now, outside its slot")
+    add_lock_wait(pub)
     pub.add_argument("--comment-retry", action="store_true",
                      help="with --file: place the first comment of a post that is live, after you checked "
                           "LinkedIn. Refused when a receipt shows the comment was placed")
@@ -1052,6 +1238,7 @@ def build_parser() -> argparse.ArgumentParser:
                                            "on stdout. Exit codes: 0 placed or found, 1 error, 2 refused, 3 unclear, "
                                            "4 not found, 5 unverifiable, 6 busy (another run held the write lock for "
                                            "300 s, nothing was sent).")
+    add_lock_wait(com)
     com.add_argument("--on", required=True, metavar="LINK", help="link or URN of the post, or of the comment to answer")
     text = com.add_mutually_exclusive_group(required=True)
     text.add_argument("--text", help="the text of the comment")
@@ -1064,18 +1251,36 @@ def build_parser() -> argparse.ArgumentParser:
                       help="read the comments back and look for this text from you; sends nothing")
     look.add_argument("--retry-unclear", action="store_true",
                       help="send again after an unclear attempt, once a person checked the comment is not there")
+    for subcommand in sub.choices.values():
+        subcommand.main_parser = parser
     return parser
 
 
+def lock_wait_arg(value: str) -> float:
+    try:
+        return writelock.wait_of(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def add_lock_wait(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--lock-wait", type=lock_wait_arg, metavar="SECONDS",
+                         help=f"how long to wait for the write lock: a number from 0 to {int(writelock.MAX_WAIT_SECONDS)} "
+                              f"(default {int(writelock.WAIT_SECONDS)})")
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    words = sys.argv[1:] if argv is None else argv
+    args = build_parser().parse_args(words)
     command = args.command or "due"
+    if command == "reschedule" or (command == "queue" and args.json):
+        return run_machine_command(args)
     try:
         if command == "init":
             cmd_init(Path(args.folder).expanduser().resolve(), args.github, args.timezone)
             return 0
         cfg = load_config(args.config)
-        now = dt.datetime.now()
+        now = queue.wall_now()
         if command == "auth":
             api.authorize(cfg, make_log(cfg), args.app)
         elif command == "refresh":
@@ -1087,14 +1292,16 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(cfg, args.online, args.fail_days)
         elif command == "schedule":
             cmd_schedule(cfg, args.action, args.auto)
+        elif command == "queue":
+            return cmd_queue(cfg, False)
         elif command == "due":
             cmd_due(cfg, now)
         elif command == "approve":
-            cmd_approve(cfg, resolve_file(cfg, args.file), args.by)
+            return cmd_approve(cfg, resolve_file(cfg, args.file), args.by, args.lock_wait)
         elif command == "check":
             cmd_check(cfg)
         elif command == "measure":
-            return cmd_measure(cfg, now, args.days_ahead)
+            return cmd_measure(cfg, now, args.days_ahead, queue.wall_now, args.lock_wait)
         elif command == "precheck":
             return cmd_precheck(cfg, now, args.days_ahead, args.json)
         elif command == "publish":
@@ -1105,10 +1312,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.comment_retry and (args.retry or mode != "dry"):
                 raise api.PublisherError("--comment-retry stands alone with --file: it takes neither "
                                          "--retry, --post nor --notify.")
-            return cmd_publish(cfg, now, mode, only, args.retry, args.require_approval, args.comment_retry)
+            return cmd_publish(cfg, now, mode, only, args.retry, args.require_approval, args.comment_retry,
+                               args.lock_wait, queue.wall_now)
         elif command == "comment":
             return linkcomment.run(cfg, args.on, args.text, args.text_file, args.text_digest, args.reply_to,
-                                   args.dry_run, args.verify, args.retry_unclear)
+                                   args.dry_run, args.verify, args.retry_unclear, lock_wait=args.lock_wait)
         return 0
     except (ConfigError, api.PublisherError, schedule.ScheduleError, queue.QueueUnreadable) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
