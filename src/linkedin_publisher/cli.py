@@ -1110,7 +1110,7 @@ class Parser(argparse.ArgumentParser):
     text on stderr. Both facts come from what argparse itself found: the command is the one the subcommand action
     wrote into the namespace of the run, and ``--json`` is an option that a parser of ``queue`` recognised (in
     any spelling argparse accepts). The promise starts when argparse has chosen ``reschedule`` or ``queue --json``:
-    an error before that (``--version=bad``, an unknown main option) is the plain argparse error."""
+    an error argparse reports before that (``--version=bad``) is plain; an unknown option, even before the command, is not."""
     state: argparse.Namespace | None = None         # on the main parser: the namespace of this run
     main_parser: Parser | None = None               # on a subcommand parser: the main parser
     json_recognised = False                         # on the main parser: a parser of this run recognised --json

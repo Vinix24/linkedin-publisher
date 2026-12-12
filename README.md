@@ -912,8 +912,8 @@ a missing argument and a value that looks like an option (`--lock-wait -inf`, `-
 has recognised `--json` after `queue`. This holds for `--json=true`, an abbreviation such as `--js`, and an
 unknown option after the command. What `argparse` decided counts, not a word in the arguments:
 `--config reschedule publish --bogus` is a `publish` error. An error that falls before `argparse` has chosen the
-command (`--version=bad reschedule ...`, an unknown main option before the command, `--json` before `queue`) is
-the plain `argparse` error, as are the commands for a person: the usage message.
+command (`--version=bad reschedule ...`, `--json` before `queue`) is the plain `argparse` error, as are the commands
+for a person. An unknown option is kept and reported once the command is chosen, wherever it stands: `--bogus queue --json` is JSON.
 
 ## Precheck: look at the coming days
 
