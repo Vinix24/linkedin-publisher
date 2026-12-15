@@ -18,7 +18,7 @@ from typing import Callable, Iterator
 import requests
 
 from . import (__version__, api, approval, checks, claims, cloud, dma, firstcomment, linkcomment, littletext,
-               measures, precheck, postqueue as queue, queuelist, reschedule, schedule, templates, writelock)
+               measures, precheck, postqueue as queue, queuelist, quota, reschedule, schedule, templates, writelock)
 from .config import DEFAULT_CONFIG_NAME, Config, ConfigError, load_config
 
 TOKEN_WARN_DAYS = 7
@@ -980,6 +980,17 @@ def cmd_queue(cfg: Config, as_json: bool) -> int:
     return 0
 
 
+def cmd_quota(cfg: Config) -> int:
+    """The call counter of the community token, as one JSON document. Reads only: no network, no lock. An
+    unreadable counter is an error object and exit 1, never an empty count."""
+    try:
+        print(json.dumps(quota.status(cfg), indent=2))
+    except quota.QuotaUnreadable as exc:
+        print(json.dumps({"status": "error", "error": str(exc)}))
+        return 1
+    return 0
+
+
 def cmd_reschedule(cfg: Config, args: argparse.Namespace) -> int:
     """Move the slot of one post. One JSON line on stdout; the exit code follows the outcome."""
     outcome = reschedule.apply(cfg, resolve_file(cfg, args.file), args.slot, args.time,
@@ -1183,6 +1194,8 @@ def build_parser() -> argparse.ArgumentParser:
                                       "only reads, never posts")
     qu.add_argument("--json", action="store_true", help="print one JSON document; an unreadable queue is an "
                                                         "error object and exit 1").machine_output = True
+    qt = sub.add_parser("quota", help="today's count of calls with the community token (UTC); reads only")
+    qt.add_argument("--json", action="store_true", help="accepted for clarity: the output is always JSON")
     res = sub.add_parser("reschedule", help="move the slot of one queued post; writes only slot and slot_time, "
                                             "takes the write lock; one JSON line, exit 0 to 6",
                          description="Move the slot of one queued post. One JSON line on stdout. Exit codes: 0 applied "
@@ -1294,6 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd_schedule(cfg, args.action, args.auto)
         elif command == "queue":
             return cmd_queue(cfg, False)
+        elif command == "quota":
+            return cmd_quota(cfg)
         elif command == "due":
             cmd_due(cfg, now)
         elif command == "approve":

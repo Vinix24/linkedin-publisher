@@ -44,7 +44,7 @@ def lp(tmp_path, monkeypatch):
     setup = community(tmp_path, monkeypatch)
     monkeypatch.setattr(linkcomment, "refuse_in_a_test_run", lambda: None)
     setup.calls = []
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         setup.calls.append(("comment", urn, text)) or "901")
     monkeypatch.setattr(api, "place_reply", lambda _c, _cr, _t, activity, parent, text:
                         setup.calls.append(("reply", activity, parent, text)) or "902")

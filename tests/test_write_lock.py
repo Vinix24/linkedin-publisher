@@ -171,7 +171,7 @@ def test_comment_with_a_busy_lock_is_busy_exit_6_and_sends_nothing(lp, capsys, m
 
 def test_a_comment_is_placed_while_the_lock_is_held_and_it_is_free_afterwards(lp, capsys, monkeypatch):
     seen = []
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         seen.append(is_held(lp.cfg.lock_file)) or "901")
     code, out = run(lp, capsys, "--on", POST_LINK, "--text", TEXT, "--text-digest", DIGEST)
     assert code == 0 and out["status"] == "placed"
@@ -281,7 +281,7 @@ def test_comment_retry_runs_while_it_holds_the_lock(setup, monkeypatch):
 def test_the_first_comment_after_a_post_goes_out_under_the_same_hold(tmp_path, monkeypatch):
     setup = make(tmp_path, monkeypatch)
     seen = []
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         seen.append(is_held(setup.cfg.lock_file)) or "777")
     path = with_comment(setup)
     assert setup.run("publish", "--post", "--file", str(path)) == 0

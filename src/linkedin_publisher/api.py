@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import requests
 
+from . import quota
 from .config import PAGE_SCOPE, Config
 
 AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
@@ -67,6 +68,25 @@ def refuse_in_a_test_run() -> None:
 
 
 # ------------------------------------------------------------------ credentials
+
+def community_call(cfg: Config, kind: str, method: str, url: str, **kwargs: Any) -> requests.Response:
+    """The one way to send a request with the community token: counted first (an attempt counts), then sent.
+    ``method`` is get, post or put. Main-token calls do not come here."""
+    quota.count(cfg, kind)
+    return getattr(requests, method)(url, **kwargs)
+
+
+class CountedSession(requests.Session):
+    """A session for a post as a page (community token): every request is counted first."""
+
+    def __init__(self, cfg: Config, kind: str):
+        super().__init__()
+        self._cfg, self._kind = cfg, kind
+
+    def request(self, method, url, *args, **kwargs):  # type: ignore[override]
+        quota.count(self._cfg, self._kind)
+        return super().request(method, url, *args, **kwargs)
+
 
 def load_credentials(cfg: Config, app: str = "main") -> dict[str, str]:
     """Read the .env file; real environment variables win over it."""
@@ -290,8 +310,11 @@ def _token_payload(resp: Any, app: str) -> dict[str, Any]:
 
 def _identify(cfg: Config, app: str, payload: dict[str, Any], log: Log) -> str:
     community = app == "community"
-    who = requests.get(ME_URL if community else USERINFO_URL,
-                       headers={"Authorization": f"Bearer {payload['access_token']}"}, timeout=30)
+    headers = {"Authorization": f"Bearer {payload['access_token']}"}
+    if community:
+        who = community_call(cfg, "verify", "get", ME_URL, headers=headers, timeout=30)
+    else:
+        who = requests.get(USERINFO_URL, headers=headers, timeout=30)
     if who.status_code != 200:
         raise PublisherError(f"{'/v2/me' if community else 'userinfo'} failed (HTTP {who.status_code}). "
                              + ("Does the community app have the r_basicprofile scope?" if community else
@@ -507,7 +530,8 @@ def publish(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], commenta
             f"unescaped reserved character ({', '.join(sorted(set(leftover)))}), not sent")
 
     refuse_in_a_test_run()
-    session = requests.Session()
+    # A page posts with the community token: every request of the session is counted. A member post is the main app.
+    session = CountedSession(cfg, "page_post") if author else requests.Session()
     session.headers.update({
         "Authorization": f"Bearer {tokens['access_token']}",
         "LinkedIn-Version": api_version(cfg, creds),
@@ -649,14 +673,14 @@ def comment_headers(cfg: Config, creds: dict[str, str], tokens: dict[str, Any]) 
 
 
 def place_comment(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], post_urn: str, text: str,
-                  url: str | None = None) -> str:
+                  url: str | None = None, kind: str = "comment") -> str:
     """Comment on a post with the community token. Returns the comment id.
 
     Every answer that is neither a success nor a clear refusal raises PublishUncertain: the
     comment may be there, and the caller never sends it a second time by itself."""
     refuse_in_a_test_run()
     return _send_comment(cfg, creds, tokens, url or comments_url(post_urn),
-                         build_comment_payload(tokens["author_urn"], post_urn, text))
+                         build_comment_payload(tokens["author_urn"], post_urn, text), kind)
 
 
 def place_reply(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], activity_urn: str,
@@ -669,9 +693,10 @@ def place_reply(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], acti
 
 
 def _send_comment(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], url: str,
-                  payload: dict[str, Any]) -> str:
+                  payload: dict[str, Any], kind: str = "comment") -> str:
     try:
-        resp = requests.post(url, headers=comment_headers(cfg, creds, tokens), json=payload, timeout=60)
+        resp = community_call(cfg, kind, "post", url, headers=comment_headers(cfg, creds, tokens),
+                              json=payload, timeout=60)
     except requests.RequestException as exc:
         raise PublishUncertain(f"No clear answer from LinkedIn ({exc}). The comment may be there.") from exc
     if resp.status_code == 426:
@@ -696,7 +721,8 @@ def read_comments(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], ta
     every page. It sends nothing, and still refuses in a test run: it carries the token."""
     refuse_in_a_test_run()
     url, headers = comments_url(target_urn), comment_headers(cfg, creds, tokens)
-    return collect_comments(lambda start: requests.get(url, headers=headers, params={"start": start}, timeout=60))
+    return collect_comments(lambda start: community_call(cfg, "read_comments", "get", url, headers=headers,
+                                                         params={"start": start}, timeout=60))
 
 
 def collect_comments(get_page: Callable[[int], Any]) -> list[Any]:

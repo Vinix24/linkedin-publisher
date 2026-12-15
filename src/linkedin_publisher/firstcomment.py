@@ -71,7 +71,7 @@ def place(cfg: Config, post: queue.Post, post_urn: str, record_path: Path, log, 
         return _failed(cfg, post, record_path, log, alert, f"the comment was not sent: {exc}")
     queue.write_receipt(cfg, "comment-attempt", post)
     try:
-        comment_id = api.place_comment(cfg, creds, tokens, post_urn, post.comment)
+        comment_id = api.place_comment(cfg, creds, tokens, post_urn, post.comment, kind="firstcomment")
     except PublishUncertain as exc:
         queue.write_receipt(cfg, "comment-uncertain", post, error=str(exc))
         record(record_path, UNCERTAIN, error=str(exc), log=log)

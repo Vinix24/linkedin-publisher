@@ -653,6 +653,20 @@ approved_at_field = "signed_off_at"
 approved_key_field = "signed_off_key"
 ```
 
+## The day counter for the community token
+
+LinkedIn allows 100 calls per member per app per day (reset 00:00 UTC) and sends no rate-limit headers, so the
+package counts. Every call with the community token is counted before it is made, a failed attempt too: comment,
+first comment, page post, reading comments back and the check after a community login. Main-token calls are another
+app and are not counted. Per UTC date, in total and per kind, in `.community-quota.json` next to the lock file;
+14 days are kept. It never holds back a post; if it cannot be written, a warning goes to stderr.
+
+`[quota]` in `publisher.toml` sets `daily_limit` (default 100) and `posting_reserve` (default 50, kept for placing).
+
+`linkedin-publisher quota --json` sends nothing and prints today (UTC): `datum`, `totaal`, `per_soort`,
+`daily_limit`, `posting_reserve` and `beschikbaar_voor_overig` (limit minus reserve minus what the other kinds used,
+never below 0). An unreadable counter file is an error, exit 1. New in 0.14.0.
+
 ## One writer at a time
 
 Two jobs can share one token: the one that posts and the one that comments. Only one of them may write to
