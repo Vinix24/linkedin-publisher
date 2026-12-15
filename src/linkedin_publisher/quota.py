@@ -7,7 +7,6 @@ daily_limit - posting_reserve - used_by_other``, never below 0. The rewrite is a
 under a short lock of its own, so a read never waits behind a long publish. An unreadable or unwritable counter goes to stderr."""
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import json
 import os
@@ -80,11 +79,6 @@ def _load(path: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _fsync_dir(folder: Path) -> None:
-    with contextlib.suppress(OSError), os.fdopen(os.open(folder, os.O_RDONLY)) as handle:  # vnx-silent-except: rename only
-        os.fsync(handle.fileno())
-
-
 def _write(path: Path, days: dict[str, dict[str, Any]]) -> None:
     """Whole file or old file: a temporary file next to it, then a rename over the original."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -94,7 +88,6 @@ def _write(path: Path, days: dict[str, dict[str, Any]]) -> None:
             fh.flush()
             os.fsync(fh.fileno())           # the bytes are on disk before the rename makes them the counter
         os.replace(tmp, path)
-        _fsync_dir(path.parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

@@ -39,14 +39,19 @@ def touches_requests(source):
     return False
 
 
-def test_only_the_transport_module_reaches_requests_and_only_in_three_functions():
-    for path in sorted(SRC.glob("*.py")):
+def test_only_the_transport_module_reaches_requests():
+    paths = sorted(SRC.rglob("*.py"))       # rglob: a subpackage counts too
+    assert SRC / "transport.py" in paths
+    for path in paths:
         source = path.read_text(encoding="utf-8")
-        assert touches_requests(source) is (path.name == "transport.py"), f"{path.name}: requests belongs in transport.py"
-    tree = ast.parse((SRC / "transport.py").read_text(encoding="utf-8"))
-    users = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
-             and any(isinstance(m, ast.Name) and m.id == "requests" for m in ast.walk(n))}
-    assert users <= {"send", "community_session", "plain_session"}      # the only places that touch requests itself
+        assert touches_requests(source) is (path.name == "transport.py"), f"{path}: requests belongs in transport.py"
+
+
+def test_the_search_covers_a_module_in_a_subfolder(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "deep.py").write_text("import requests\n", encoding="utf-8")
+    assert [p.name for p in tmp_path.rglob("*.py") if touches_requests(p.read_text())] == ["deep.py"]
+    assert list(tmp_path.glob("*.py")) == []        # the old search saw nothing
 
 
 def test_the_structural_check_fails_on_an_alias_a_from_import_and_a_handed_on_module():
@@ -121,11 +126,12 @@ def test_a_failed_call_counts_and_a_main_app_call_does_not(qs, monkeypatch, allo
     with pytest.raises(api.PublishUncertain):
         api.place_comment(qs.cfg, CREDS, TOKENS, POST, "hi")
     assert day(qs.cfg)["kinds"]["comment"] == day(qs.cfg)["total"] == 1
-    monkeypatch.setattr(api, "read_tokens", lambda _cfg: TOKENS)
+    main = {**TOKENS, "access_token": "main-t"}        # another string than the community token the guard knows
+    monkeypatch.setattr(api, "read_tokens", lambda _cfg: main)
     Wire(monkeypatch, lambda _request: (200, {}, {"sub": "x", "name": "N"}))
     assert api.verify_online(qs.cfg) == "N"
     Wire(monkeypatch, lambda _request: (201, {"x-restli-id": "urn:li:share:9"}, {}))
-    assert api.publish(qs.cfg, CREDS, TOKENS, "hi") == "urn:li:share:9"        # a member post is the main app too
+    assert api.publish(qs.cfg, CREDS, main, "hi") == "urn:li:share:9"        # a member post is the main app too
     assert day(qs.cfg)["total"] == 1
 
 
@@ -251,3 +257,19 @@ def test_the_date_is_taken_after_the_lock_so_a_wait_across_midnight_counts_on_th
     monkeypatch.setattr(quota, "Budget", budget_made_while_the_clock_crosses_midnight)
     assert quota.count(qs.cfg, "comment") is True
     assert list(json.loads(qs.cfg.quota_file.read_text())["days"]) == ["2026-12-16"]
+
+
+def test_the_guard_fails_a_community_token_that_bypasses_the_counter(qs, monkeypatch):
+    cfg = qs.cfg
+    cfg.community_tokens_file.write_text(json.dumps({"access_token": "comm-tok", "app": "community"}))
+    token = api.read_tokens(cfg, "community")["access_token"]
+    url = "http://127.0.0.1:9/x"
+    for attempt in (lambda: transport.send("get", url, headers={"Authorization": f"Bearer {token}"}),
+                    lambda: transport.plain_session().get(url, headers={"Authorization": f"Bearer {token}"})):
+        with pytest.raises(AssertionError, match="CountingAdapter"):
+            attempt()
+    Wire(monkeypatch)       # the transport of the day counter itself passes, and so does the main token
+    transport.send("get", url, headers={"Authorization": "Bearer main-tok"})
+    transport.send("get", url)
+    transport.community_call(cfg, "verify", "get", url, headers={"Authorization": f"Bearer {token}"})
+    assert day(cfg)["kinds"]["verify"] == 1

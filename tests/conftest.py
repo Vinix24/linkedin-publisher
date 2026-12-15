@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+import requests
 from requests.adapters import HTTPAdapter
 
 from linkedin_publisher import api, cli, transport
@@ -100,6 +101,44 @@ def no_request_leaves_this_machine(monkeypatch):
         return real_send(adapter, request, *args, **kwargs)
 
     monkeypatch.setattr(HTTPAdapter, "send", loopback_only)
+
+
+@pytest.fixture(autouse=True)
+def community_token_only_through_the_counter(monkeypatch):
+    """A sending with a community token that skips transport.CountingAdapter fails the test (checked in HTTPAdapter.send
+    and Session.send; read_tokens and community_session are wrapped, not changed)."""
+    seen: set[str] = set()
+    real_read, real_session = api.read_tokens, transport.community_session
+
+    def read_tokens(cfg, app="main", *args, **kwargs):
+        tokens = real_read(cfg, app, *args, **kwargs)
+        if app == "community" and tokens.get("access_token"):
+            seen.add(f"Bearer {tokens['access_token']}")
+        return tokens
+
+    def community_session(cfg, kind, authorization):
+        seen.add(authorization)
+        return real_session(cfg, kind, authorization)
+
+    def check(adapter, request):
+        if request.headers.get("Authorization") in seen and not isinstance(adapter, transport.CountingAdapter):
+            raise AssertionError(f"a community token was sent through {type(adapter).__name__}, not "
+                                 f"transport.CountingAdapter: the day counter would not see {request.method} {request.url}")
+
+    real_adapter_send, real_session_send = HTTPAdapter.send, requests.Session.send
+
+    def adapter_send(adapter, request, *args, **kwargs):
+        check(adapter, request)
+        return real_adapter_send(adapter, request, *args, **kwargs)
+
+    def session_send(session, request, **kwargs):
+        check(session.get_adapter(request.url), request)
+        return real_session_send(session, request, **kwargs)
+
+    monkeypatch.setattr(api, "read_tokens", read_tokens)
+    monkeypatch.setattr(transport, "community_session", community_session)
+    monkeypatch.setattr(requests.Session, "send", session_send)
+    monkeypatch.setattr(HTTPAdapter, "send", adapter_send)
 
 
 @pytest.fixture(autouse=True)
