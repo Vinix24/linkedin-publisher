@@ -44,7 +44,7 @@ def test_only_the_transport_module_reaches_requests():
     assert SRC / "transport.py" in paths
     for path in paths:
         source = path.read_text(encoding="utf-8")
-        assert touches_requests(source) is (path.name == "transport.py"), f"{path}: requests belongs in transport.py"
+        assert touches_requests(source) is (path == SRC / "transport.py"), f"{path}: requests belongs in transport.py"
 
 
 def test_the_search_covers_a_module_in_a_subfolder(tmp_path):
@@ -273,3 +273,21 @@ def test_the_guard_fails_a_community_token_that_bypasses_the_counter(qs, monkeyp
     transport.send("get", url)
     transport.community_call(cfg, "verify", "get", url, headers={"Authorization": f"Bearer {token}"})
     assert day(cfg)["kinds"]["verify"] == 1
+
+
+def test_the_guard_knows_a_token_from_a_refresh(qs, monkeypatch):
+    cfg = qs.cfg
+    monkeypatch.setattr(api, "TOKEN_URL", "http://127.0.0.1:9/token")
+    Wire(monkeypatch, lambda _request: (200, {}, {"access_token": "fresh-tok", "expires_in": 3600}))
+    old = {"access_token": "old-tok", "refresh_token": "r", "app": "community", "access_expires_at": "2000-01-01T00:00:00"}
+    creds = {"LINKEDIN_COMMUNITY_CLIENT_ID": "i", "LINKEDIN_COMMUNITY_CLIENT_SECRET": "s"}
+    assert api.ensure_access_token(cfg, creds, old, print, "community")["access_token"] == "fresh-tok"
+    with pytest.raises(AssertionError, match="CountingAdapter"):
+        transport.send("get", "http://127.0.0.1:9/x", headers={"Authorization": "Bearer fresh-tok"})
+
+
+def test_the_guard_knows_a_token_from_a_replaced_read_tokens(qs, monkeypatch):
+    monkeypatch.setattr(api, "read_tokens", lambda _cfg, app="main": {"access_token": "swapped-tok"})
+    assert api.read_tokens(qs.cfg, "community")["access_token"] == "swapped-tok"
+    with pytest.raises(AssertionError, match="CountingAdapter"):
+        transport.send("get", "http://127.0.0.1:9/x", headers={"Authorization": "Bearer swapped-tok"})

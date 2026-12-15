@@ -106,19 +106,40 @@ def no_request_leaves_this_machine(monkeypatch):
 @pytest.fixture(autouse=True)
 def community_token_only_through_the_counter(monkeypatch):
     """A sending with a community token that skips transport.CountingAdapter fails the test (checked in HTTPAdapter.send
-    and Session.send; read_tokens and community_session are wrapped, not changed)."""
+    and Session.send). A community token is known from where the package gets it: read_tokens (also a test's own
+    replacement of it), _token_payload and write_tokens for the community app, and community_session."""
     seen: set[str] = set()
-    real_read, real_session = api.read_tokens, transport.community_session
+    real_session, real_payload, real_write = transport.community_session, api._token_payload, api.write_tokens
 
-    def read_tokens(cfg, app="main", *args, **kwargs):
-        tokens = real_read(cfg, app, *args, **kwargs)
-        if app == "community" and tokens.get("access_token"):
-            seen.add(f"Bearer {tokens['access_token']}")
-        return tokens
+    def know(tokens):
+        seen.add(f"Bearer {tokens['access_token']}") if isinstance(tokens, dict) and tokens.get("access_token") else None
+
+    def recording(read):
+        def read_tokens(cfg, *args, **kwargs):
+            tokens = read(cfg, *args, **kwargs)
+            if "community" in (*args, kwargs.get("app")):
+                know(tokens)
+            return tokens
+        return read_tokens
+
+    def token_payload(resp, app):
+        payload = real_payload(resp, app)
+        know(payload) if app == "community" else None
+        return payload
+
+    def write_tokens(cfg, data, app="main"):
+        know(data) if app == "community" else None
+        return real_write(cfg, data, app)
 
     def community_session(cfg, kind, authorization):
         seen.add(authorization)
         return real_session(cfg, kind, authorization)
+
+    real_setattr = monkeypatch.setattr
+
+    def setattr_(target, name, *value, **kw):      # a test that replaces api.read_tokens is recorded as well
+        wrap = target is api and name == "read_tokens" and value and callable(value[0])
+        return real_setattr(target, name, *((recording(value[0]),) if wrap else value), **kw)
 
     def check(adapter, request):
         if request.headers.get("Authorization") in seen and not isinstance(adapter, transport.CountingAdapter):
@@ -135,10 +156,13 @@ def community_token_only_through_the_counter(monkeypatch):
         check(session.get_adapter(request.url), request)
         return real_session_send(session, request, **kwargs)
 
-    monkeypatch.setattr(api, "read_tokens", read_tokens)
-    monkeypatch.setattr(transport, "community_session", community_session)
-    monkeypatch.setattr(requests.Session, "send", session_send)
-    monkeypatch.setattr(HTTPAdapter, "send", adapter_send)
+    real_setattr(api, "read_tokens", recording(api.read_tokens))
+    real_setattr(api, "_token_payload", token_payload)
+    real_setattr(api, "write_tokens", write_tokens)
+    monkeypatch.setattr = setattr_
+    real_setattr(transport, "community_session", community_session)
+    real_setattr(requests.Session, "send", session_send)
+    real_setattr(HTTPAdapter, "send", adapter_send)
 
 
 @pytest.fixture(autouse=True)

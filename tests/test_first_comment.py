@@ -6,7 +6,9 @@ import urllib.parse
 from types import SimpleNamespace
 
 import pytest
+import requests
 from conftest import CREDS, TOKENS, Setup
+from requests.adapters import HTTPAdapter
 
 from linkedin_publisher import api, approval, claims, cli, firstcomment, littletext
 from linkedin_publisher import postqueue as queue
@@ -97,12 +99,16 @@ def test_payload_and_url():
 def test_place_comment_sends_headers_and_reads_the_id(cfg, monkeypatch, allow_linkedin_send_under_test):
     seen = {}
 
-    def post(_session, _method, url, headers, json, timeout):
-        seen.update(url=url, headers=headers, body=json)
-        return answer(201, {"x-restli-id": "99"})
+    def send(_adapter, request, **_kw):       # under HTTPAdapter.send: a plain session instead of the counting one fails
+        seen.update(url=request.url, headers=request.headers, body=json.loads(request.body))
+        reply = requests.Response()
+        reply.status_code, reply.url, reply.request = 201, request.url, request
+        reply.headers["x-restli-id"], reply._content, reply._content_consumed = "99", b"{}", True
+        return reply
 
-    monkeypatch.setattr(api.requests.Session, "request", post)
-    assert api.place_comment(cfg, CREDS, COMMUNITY_TOKENS, POST_URN, "Hi") == "99"
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    monkeypatch.setattr(api, "read_tokens", lambda _cfg, app="main": COMMUNITY_TOKENS)     # the guard learns the token here
+    assert api.place_comment(cfg, CREDS, api.read_tokens(cfg, "community"), POST_URN, "Hi") == "99"
     assert urllib.parse.unquote(seen["url"]).endswith("urn:li:share:1/comments")
     assert seen["headers"]["LinkedIn-Version"] == cfg.api_version
     assert seen["headers"]["X-Restli-Protocol-Version"] == "2.0.0"
