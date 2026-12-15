@@ -1,12 +1,10 @@
 """A day counter for every call made with the community token.
 
 LinkedIn allows 100 calls per member per app per day (reset 00:00 UTC) and sends no rate-limit headers, so the
-package counts: per UTC date, in total and per kind, in ``cfg.quota_file``. A call is counted before it is made
-(an attempt counts, also when it fails); main-token calls are another app and do not count. The counter never
-stops a call: ``beschikbaar_voor_overig = daily_limit - posting_reserve - used_by_other``, never below 0.
-
-The rewrite is a temporary file (synced) and ``os.replace``, under a short lock of its own: a read must not wait behind
-a long publish. A counter that cannot be read or written is reported on stderr and the call goes on."""
+package counts, per UTC date, in total and per kind, in ``cfg.quota_file``. A call is counted before it is made (a failed
+attempt too); main-token calls are another app. The counter never stops a call: ``beschikbaar_voor_overig =
+daily_limit - posting_reserve - used_by_other``, never below 0. The rewrite is a synced temporary file and ``os.replace``
+under a short lock of its own, so a read never waits behind a long publish. An unreadable or unwritable counter goes to stderr."""
 from __future__ import annotations
 
 import contextlib
@@ -103,8 +101,7 @@ def _write(path: Path, days: dict[str, dict[str, Any]]) -> None:
 
 
 def count(cfg: Config, kind: str, now: dt.datetime | None = None) -> bool:
-    """Count one call of ``kind`` on the UTC date of ``now``. True when written; False, with the reason on stderr,
-    when the counter could not be updated (the call goes on). An unknown kind raises ValueError."""
+    """Count one call of ``kind`` (UTC date of ``now``). False, reason on stderr, if it could not be written; unknown kind: ValueError."""
     if kind not in KINDS:
         raise ValueError(f"unknown kind of call: {kind!r}")
     if now is not None:

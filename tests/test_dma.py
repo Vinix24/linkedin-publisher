@@ -587,7 +587,8 @@ def test_b3_a_failed_identity_lookup_shows_a_fixed_message_only(three_apps, monk
 
     monkeypatch.setattr(api.webbrowser, "open", open_url)
     monkeypatch.setattr(api.requests, "post", lambda url, data=None, **_: Reply(200, {"access_token": "tok"}))
-    monkeypatch.setattr(api.requests, "get", lambda *a, **k: Reply(401, OAUTH_ERROR))
+    monkeypatch.setattr(api.requests, "get", lambda *a, **k: Reply(401, OAUTH_ERROR))  # main: userinfo
+    monkeypatch.setattr(api.requests.Session, "request", lambda *a, **k: Reply(401, OAUTH_ERROR))  # community: /v2/me
     assert three_apps.run("auth", "--app", app) == 1
     shown = capsys.readouterr()
     assert CANARY not in shown.out + shown.err and "HTTP 401" in shown.err

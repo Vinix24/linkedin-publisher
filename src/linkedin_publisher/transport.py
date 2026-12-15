@@ -1,6 +1,6 @@
 """The one module that imports ``requests``, so the day counter sees every send. A request that carries the community
-token (the ``Authorization`` header of the session, never the URL) is counted in ``CountingAdapter.send``, the lowest
-point a request passes: redirect follow-ups and uploads included. Everything else goes through ``send``, uncounted."""
+token (the session's ``Authorization`` header, never the URL) is counted in ``CountingAdapter.send``, the lowest point
+a request passes (redirects and uploads included). Everything else goes through ``send``, uncounted."""
 from __future__ import annotations
 
 from typing import Any

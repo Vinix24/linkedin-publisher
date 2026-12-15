@@ -80,7 +80,8 @@ def test_parse_me():
 def test_authorize_community_uses_its_scopes_keys_and_me(community_cfg, login, monkeypatch):
     community_cfg.env_file.write_text(COMMUNITY_ENV)
     called = []
-    monkeypatch.setattr(api.requests, "get", lambda url, **_: called.append(url) or Reply(200, {"id": "me1"}))
+    monkeypatch.setattr(api.requests.Session, "request",
+                        lambda _s, _m, url, **_: called.append(url) or Reply(200, {"id": "me1"}))
     assert api.authorize(community_cfg, lambda _m: None, "community") == "urn:li:person:me1"
     query = urllib.parse.parse_qs(urllib.parse.urlparse(login["urls"][0]).query)
     assert query["scope"] == [COMMUNITY_SCOPES] and query["client_id"] == ["c-id"]
@@ -101,7 +102,8 @@ def test_authorize_community_compares_accounts_by_name(community_cfg, login, mon
     community_cfg.tokens_file.write_text(json.dumps({"author_urn": "urn:li:person:main1",
                                                      "access_token": "main-tok"}))
     me = Reply(200, {"id": "app2id", "localizedFirstName": "Jan", "localizedLastName": "Jansen"})
-    monkeypatch.setattr(api.requests, "get", lambda url, **_: me if url == api.ME_URL else userinfo)
+    monkeypatch.setattr(api.requests.Session, "request", lambda _s, _m, url, **_: me)  # /v2/me: counted session
+    monkeypatch.setattr(api.requests, "get", lambda url, **_: userinfo)  # userinfo: the main token, uncounted
     lines = []
     if not saved:
         with pytest.raises(api.PublisherError, match="different LinkedIn account"):
@@ -123,7 +125,7 @@ def test_authorize_with_a_page_asks_for_the_page_scope_and_saves_it(community_cf
                                          + '[pages.acme]\norganization = "urn:li:organization:1"\n')
     cfg = load_config(str(community_cfg.config_path))
     cfg.env_file.write_text(COMMUNITY_ENV)
-    monkeypatch.setattr(api.requests, "get", lambda url, **_: Reply(200, {"id": "me1"}))
+    monkeypatch.setattr(api.requests.Session, "request", lambda _s, _m, url, **_: Reply(200, {"id": "me1"}))
     api.authorize(cfg, lambda _m: None, "community")
     query = urllib.parse.parse_qs(urllib.parse.urlparse(login["urls"][0]).query)
     assert query["scope"] == [COMMUNITY_SCOPES + " w_organization_social"]

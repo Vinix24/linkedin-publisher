@@ -389,7 +389,6 @@ def build_post_payload(author: str, commentary: str, media_urn: str | None = Non
     return payload
 
 
-# A raw put: only the session's Authorization goes along, as before (None drops a header).
 UPLOAD_HEADERS = {"Content-Type": None, "LinkedIn-Version": None, "X-Restli-Protocol-Version": None}
 
 
@@ -512,7 +511,6 @@ def publish(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], commenta
             f"unescaped reserved character ({', '.join(sorted(set(leftover)))}), not sent")
 
     refuse_in_a_test_run()
-    # A page posts with the community token and every sending is counted; a member post is the main app.
     bearer = f"Bearer {tokens['access_token']}"
     session = transport.community_session(cfg, "page_post", bearer) if author else transport.plain_session()
     session.headers.update({
