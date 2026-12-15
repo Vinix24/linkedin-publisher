@@ -17,9 +17,8 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-import requests
 
-from . import __version__
+from . import __version__, transport
 
 SEPARATOR = " | "
 MAX_BYTES = 5 * 1024 * 1024          # a page is read up to this far when it has to contain a text
@@ -81,15 +80,15 @@ def run(check: Check, timeout: float) -> Failure | None:
         return Failure(check, "unreadable", check.problem)
     headers = {"User-Agent": f"linkedin-publisher/{__version__} (check before sending)"}
     try:
-        with requests.get(check.url, headers=headers, timeout=timeout, allow_redirects=True, stream=True) as response:
+        with transport.send("get", check.url, headers=headers, timeout=timeout, allow_redirects=True, stream=True) as response:
             if response.status_code != 200:
                 return Failure(check, "status", f"answered {response.status_code}, expected 200")
             if check.text is None:
                 return None
             body = _read(response, timeout)
-    except requests.Timeout:
+    except transport.Timeout:
         return Failure(check, "network", f"timed out after {timeout:g} seconds")
-    except requests.RequestException as exc:
+    except transport.RequestException as exc:
         return Failure(check, "network", f"could not be reached: {str(exc)[:200]}")
     if check.text not in body:
         return Failure(check, "text", f'answered 200 but the page does not contain "{check.text}"')
@@ -101,7 +100,7 @@ def run_all(checks: list[Check], timeout: float) -> list[Failure]:
     return [failure for check in checks if (failure := run(check, timeout)) is not None]
 
 
-def _read(response: requests.Response, timeout: float) -> str:
+def _read(response: transport.Response, timeout: float) -> str:
     deadline = time.monotonic() + timeout
     data = bytearray()
     for chunk in response.iter_content(chunk_size=65536):
@@ -109,7 +108,7 @@ def _read(response: requests.Response, timeout: float) -> str:
         if len(data) >= MAX_BYTES:
             break
         if time.monotonic() > deadline:
-            raise requests.Timeout()
+            raise transport.Timeout()
     declared = re.search(r"charset=([^\s;]+)", response.headers.get("Content-Type", ""), re.IGNORECASE)
     try:
         return bytes(data).decode(declared.group(1).strip("\"'") if declared else "utf-8", errors="replace")

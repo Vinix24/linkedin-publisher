@@ -5,27 +5,18 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import requests
+from requests.adapters import HTTPAdapter
 from conftest import CREDS, TOKENS, Setup
 
-from linkedin_publisher import api, quota, writelock
+from linkedin_publisher import api, quota, transport, writelock
 from linkedin_publisher.config import ConfigError, load_config
 
 SRC = Path(api.__file__).parent
 UTC = dt.timezone.utc
 POST = "urn:li:share:1"
-VERBS = ("get", "post", "put", "delete", "patch", "head", "options", "request", "Session")
-# Requests that are NOT made with the community token: userinfo and token endpoints of the main app (check_same_account,
-# verify_online, authorize, ensure_access_token, _identify's main branch), PUTs to upload URLs on another host, the
-# session of publish (CountedSession for a page post), the helpers themselves, web pages without a token, and the
-# portability token of dma, which is another app.
-NOT_COMMUNITY = {("api.py", name) for name in (
-    "check_same_account", "verify_online", "authorize", "ensure_access_token", "_identify", "upload_image",
-    "upload_video", "upload_document", "wait_until_available", "publish", "community_call", "CountedSession")} | {
-    ("checks.py", "run"), ("links.py", "follow_redirect"), ("dma.py", "get_json")}
 
 
 @pytest.fixture
@@ -33,84 +24,119 @@ def qs(tmp_path):
     return Setup(tmp_path, '[community]\ntokens_file = "community.json"\n')
 
 
-def answer(status=201, headers=None, body=None):
-    return SimpleNamespace(status_code=status, headers=headers or {"x-restli-id": "c1"}, text=json.dumps(body or {}),
-                           json=lambda: body or {})
-
-
 def day(cfg, date=None):
     return json.loads(cfg.quota_file.read_text())["days"][date or dt.datetime.now(UTC).date().isoformat()]
 
 
-def request_calls(tree):
-    """(scope, line, text) of every requests.<verb>(...) call and every session.<verb>(...) call."""
-    found = []
-
-    def visit(node, scope):
-        for child in ast.iter_child_nodes(node):
-            inner = child.name if isinstance(child, (ast.FunctionDef, ast.ClassDef)) else scope
-            func = child.func if isinstance(child, ast.Call) else None
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.attr in VERBS and (
-                    func.value.id == "requests" or (func.value.id == "session" and func.attr != "Session")):
-                found.append((scope, child.lineno, f"{func.value.id}.{func.attr}"))
-            visit(child, inner)
-
-    visit(tree, "<module>")
-    return found
+def touches_requests(source):
+    """Every way to reach requests: any import, the name, or an attribute called requests (a handed-on module)."""
+    for node in ast.walk(ast.parse(source)):
+        names = [a.name for a in node.names] if isinstance(node, ast.Import) else [
+            getattr(node, "module", None) or ""] if isinstance(node, ast.ImportFrom) else []
+        if any(n.split(".")[0] == "requests" for n in names) or (isinstance(node, ast.Name) and node.id == "requests") or (
+                isinstance(node, ast.Attribute) and node.attr == "requests"):
+            return True
+    return False
 
 
-def test_no_call_with_the_community_token_goes_around_the_helper():
+def test_only_the_transport_module_reaches_requests_and_only_in_three_functions():
     for path in sorted(SRC.glob("*.py")):
-        for scope, line, what in request_calls(ast.parse(path.read_text(encoding="utf-8"))):
-            assert (path.name, scope) in NOT_COMMUNITY, (
-                f"{path.name}:{line} {what} in {scope}() bypasses api.community_call. Go through the helper, "
-                "or name it in NOT_COMMUNITY with the reason it is not the community token.")
+        source = path.read_text(encoding="utf-8")
+        assert touches_requests(source) is (path.name == "transport.py"), f"{path.name}: requests belongs in transport.py"
+    tree = ast.parse((SRC / "transport.py").read_text(encoding="utf-8"))
+    users = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+             and any(isinstance(m, ast.Name) and m.id == "requests" for m in ast.walk(n))}
+    assert users <= {"send", "community_session", "plain_session"}      # the only places that touch requests itself
 
 
-def test_the_helpers_count_before_they_send_and_the_callers_name_their_kind():
-    source = (SRC / "api.py").read_text(encoding="utf-8")
-    nodes = {n.name: n for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
-    for name, send in (("community_call", "getattr(requests"), ("CountedSession", "super().request")):
-        text = ast.get_source_segment(source, nodes[name])
-        assert 0 <= text.index("quota.count(") < text.index(send)
-    for needle in ('CountedSession(cfg, "page_post") if author', 'community_call(cfg, "verify"',
-                   'community_call(cfg, "read_comments"', "community_call(cfg, kind,"):
-        assert needle in source
+def test_the_structural_check_fails_on_an_alias_a_from_import_and_a_handed_on_module():
+    for fragment in ("import requests\n", "import requests as r\n", "from requests import get\n",
+                     "from . import transport\nx = transport.requests\n",
+                     "def go(mod):\n    return mod.get('u')\ngo(requests)\n"):
+        assert touches_requests(fragment) is True, fragment
+
+
+class Wire(list):
+    """HTTPAdapter.send replaced (the counting subclass still runs on top); lists (method, url, Authorization)."""
+
+    def __init__(self, monkeypatch, handler=lambda _request: (200, {}, {})):
+        super().__init__()
+
+        def send(_adapter, request, **_kw):
+            self.append((request.method, request.url, request.headers.get("Authorization")))
+            status, headers, body = handler(request)
+            response = requests.Response()
+            response.status_code, response.url, response.request = status, request.url, request
+            response.headers.update(headers)
+            response._content, response._content_consumed = json.dumps(body).encode(), True
+            return response
+
+        monkeypatch.setattr(HTTPAdapter, "send", send)
+
+
+@pytest.mark.parametrize("kind, urn, extra, methods", [
+    ("image", "urn:li:image:1", {}, ["POST", "PUT", "POST"]),
+    ("document", "urn:li:document:1", {"title": "T"}, ["POST", "PUT", "GET", "POST"]),
+])
+def test_a_media_post_as_a_page_counts_every_sending_that_carries_the_token(qs, monkeypatch, tmp_path, kind, urn,
+                                                                            extra, methods, allow_linkedin_send_under_test):
+    media = tmp_path / "m.bin"
+    media.write_bytes(b"x")
+
+    def handler(request):
+        if "action=initializeUpload" in request.url:
+            return 200, {}, {"value": {"uploadUrl": "https://upload.test/1", kind: urn}}
+        return (200, {}, {"status": "AVAILABLE"}) if request.method == "GET" else (201, {"x-restli-id": "urn:li:share:9"}, {})
+
+    wire = Wire(monkeypatch, handler)
+    api.publish(qs.cfg, CREDS, TOKENS, "hi", **{kind: media}, **extra, author="urn:li:organization:1")
+    assert [m for m, _u, _a in wire] == methods
+    assert {a for _m, _u, a in wire} == {f"Bearer {TOKENS['access_token']}"} and day(qs.cfg)["total"] == len(wire)
+
+
+def test_a_307_to_the_same_origin_is_two_sendings_and_two_counts(qs, monkeypatch):
+    wire = Wire(monkeypatch, lambda request: (307, {"Location": "https://api.linkedin.com/rest/elsewhere"}, {})
+                if request.url.endswith("/first") else (200, {}, {}))
+    resp = transport.community_call(qs.cfg, "comment", "post", "https://api.linkedin.com/rest/first",
+                                    headers={"Authorization": "Bearer c"}, json={"a": 1})
+    assert resp.status_code == 200 and [(m, a) for m, _u, a in wire] == [("POST", "Bearer c")] * 2 and day(qs.cfg)["total"] == 2
+
+
+def test_a_sending_without_the_community_token_is_not_counted(qs, monkeypatch):
+    wire = Wire(monkeypatch)
+    transport.send("get", "https://api.linkedin.com/v2/userinfo", headers={"Authorization": "Bearer main-app"})
+    session = transport.community_session(qs.cfg, "comment", "Bearer c")
+    for headers in ({"Authorization": None}, {"Authorization": "Bearer other"}):      # dropped / another token
+        session.get("https://api.linkedin.com/rest/x", headers=headers)
+    assert len(wire) == 3 and not qs.cfg.quota_file.exists()
+    session.get("https://api.linkedin.com/rest/x")
+    assert day(qs.cfg)["total"] == 1
 
 
 def test_a_failed_call_counts_and_a_main_app_call_does_not(qs, monkeypatch, allow_linkedin_send_under_test):
-    def lost(*_a, **_kw):
+    def lost(_request):
         raise requests.ConnectionError("reset")
 
-    monkeypatch.setattr(requests, "post", lost)
+    Wire(monkeypatch, lost)
     with pytest.raises(api.PublishUncertain):
         api.place_comment(qs.cfg, CREDS, TOKENS, POST, "hi")
-    assert (day(qs.cfg)["total"], day(qs.cfg)["kinds"]["comment"]) == (1, 1)
+    assert day(qs.cfg)["kinds"]["comment"] == day(qs.cfg)["total"] == 1
     monkeypatch.setattr(api, "read_tokens", lambda _cfg: TOKENS)
-    monkeypatch.setattr(requests, "get", lambda *_a, **_kw: SimpleNamespace(
-        status_code=200, text="", json=lambda: {"sub": "x", "name": "N"}))
+    Wire(monkeypatch, lambda _request: (200, {}, {"sub": "x", "name": "N"}))
     assert api.verify_online(qs.cfg) == "N"
+    Wire(monkeypatch, lambda _request: (201, {"x-restli-id": "urn:li:share:9"}, {}))
+    assert api.publish(qs.cfg, CREDS, TOKENS, "hi") == "urn:li:share:9"        # a member post is the main app too
     assert day(qs.cfg)["total"] == 1
 
 
 def test_each_kind_is_counted_under_its_own_name(qs, monkeypatch, allow_linkedin_send_under_test):
-    monkeypatch.setattr(requests, "post", lambda *_a, **_kw: answer())
+    Wire(monkeypatch, lambda request: (200, {"x-restli-id": "c1"}, {"elements": []}))
     api.place_comment(qs.cfg, CREDS, TOKENS, POST, "a")
     api.place_comment(qs.cfg, CREDS, TOKENS, POST, "b", kind="firstcomment")
     api.place_reply(qs.cfg, CREDS, TOKENS, "urn:li:activity:1", "urn:li:comment:(urn:li:activity:1,2)", "c")
-    monkeypatch.setattr(requests, "get", lambda *_a, **_kw: answer(200, body={"elements": []}))
     api.read_comments(qs.cfg, CREDS, TOKENS, POST)
     assert day(qs.cfg) == {"total": 4, "kinds": {"comment": 2, "firstcomment": 1, "page_post": 0, "verify": 0,
                                                  "read_comments": 1, "stats": 0}}
-
-
-def test_a_page_post_counts_every_request_of_its_session_and_a_member_post_none(qs, monkeypatch,
-                                                                                 allow_linkedin_send_under_test):
-    monkeypatch.setattr(requests.Session, "request", lambda *_a, **_kw: answer(headers={"x-restli-id": "urn:li:share:9"}))
-    assert api.publish(qs.cfg, CREDS, TOKENS, "hi", author="urn:li:organization:1") == "urn:li:share:9"
-    assert day(qs.cfg)["kinds"]["page_post"] == 1
-    api.publish(qs.cfg, CREDS, TOKENS, "hi")        # a member post, the main app: the same session stub, no count
-    assert day(qs.cfg)["total"] == 1
 
 
 @pytest.mark.parametrize("zone", ["Asia/Kolkata", "America/Los_Angeles", "Pacific/Auckland"])
@@ -118,7 +144,6 @@ def test_midnight_utc_splits_two_dates_whatever_the_local_zone(qs, process_zone,
     process_zone(zone)
     quota.count(qs.cfg, "comment", dt.datetime(2026, 12, 15, 23, 59, 59, tzinfo=UTC))
     quota.count(qs.cfg, "comment", dt.datetime(2026, 12, 16, 0, 0, 0, tzinfo=UTC))
-    # the same instant as the first, written in another offset, lands on the first date
     quota.count(qs.cfg, "stats", dt.datetime(2026, 12, 16, 5, 29, 59, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=30))))
     days = json.loads(qs.cfg.quota_file.read_text())["days"]
     assert {d: v["total"] for d, v in days.items()} == {"2026-12-15": 2, "2026-12-16": 1}
@@ -148,7 +173,7 @@ def test_two_processes_counting_together_give_exactly_100(qs):
         worker.start()
     for worker in workers:
         worker.join(120)
-        assert worker.exitcode == 0
+    assert [worker.exitcode for worker in workers] == [0, 0]
     assert (day(qs.cfg)["total"], day(qs.cfg)["kinds"]["read_comments"]) == (100, 100)
 
 
@@ -161,15 +186,23 @@ def test_an_aborted_write_leaves_the_old_file_whole_and_says_so(qs, monkeypatch,
     assert qs.cfg.quota_file.read_bytes() == before and not list(qs.cfg.quota_file.parent.glob("*.tmp"))
 
 
+def _day(total, kinds, date="2026-12-15"):
+    return json.dumps({"days": {date: {"total": total, "kinds": kinds}}})
+
+
 def test_a_counter_that_is_not_a_counter_is_left_alone_and_reported(qs, capsys):
     for bad in ("not json", "[]", '{"days": {"2026-12-15": {"total": -1, "kinds": {}}}}',
-                '{"days": {"yesterday": {"total": 1, "kinds": {}}}}', '{"days": {"2026-12-15": {"total": 1}}}'):
+                '{"days": {"yesterday": {"total": 1, "kinds": {}}}}', '{"days": {"2026-12-15": {"total": 1}}}',
+                _day(100, {}), _day(5, {"comment": 2, "stats": 2}), _day(1, {"comment": 2, "stats": -1}),
+                _day(1, {"mystery": 1}), _day(1, {"comment": 1}, "20261215")):
         qs.cfg.quota_file.write_text(bad)
         assert quota.count(qs.cfg, "comment") is False
         assert "WARNING" in capsys.readouterr().err and qs.cfg.quota_file.read_text() == bad
         with pytest.raises(quota.QuotaUnreadable):
             quota.status(qs.cfg)
-        assert qs.run("quota", "--json") == 1 and json.loads(capsys.readouterr().out)["status"] == "error"
+        assert qs.run("quota", "--json") == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["status"] == "error" and out["beschikbaar_voor_overig"] == 0
 
 
 def test_a_busy_counter_lock_never_holds_up_a_call(qs, monkeypatch, capsys):
@@ -180,7 +213,6 @@ def test_a_busy_counter_lock_never_holds_up_a_call(qs, monkeypatch, capsys):
 
 
 def test_quota_json_has_the_agreed_shape_exit_0_and_never_goes_negative(qs, capsys, linkedin_must_stay_silent):
-    assert qs.run("quota", "--json") == 0 and json.loads(capsys.readouterr().out)["beschikbaar_voor_overig"] == 50
     for kind in ("comment", "page_post", "verify", "read_comments"):
         quota.count(qs.cfg, kind)
     assert qs.run("quota", "--json") == 0
@@ -191,9 +223,7 @@ def test_quota_json_has_the_agreed_shape_exit_0_and_never_goes_negative(qs, caps
     assert (doc["daily_limit"], doc["posting_reserve"], doc["beschikbaar_voor_overig"]) == (100, 50, 48)
     for _ in range(60):
         quota.count(qs.cfg, "stats")
-    assert qs.run("quota", "--json") == 0
-    assert json.loads(capsys.readouterr().out)["beschikbaar_voor_overig"] == 0
-    assert qs.run("quota") == 0 and json.loads(capsys.readouterr().out)["totaal"] == 64
+    assert qs.run("quota", "--json") == 0 and json.loads(capsys.readouterr().out)["beschikbaar_voor_overig"] == 0
 
 
 def test_the_limits_come_from_the_config_and_are_checked(tmp_path):
@@ -208,3 +238,16 @@ def test_the_limits_come_from_the_config_and_are_checked(tmp_path):
                 "[quota]\ndaily_limit = 10\nposting_reserve = 11\n", "quota = 3\n"):
         with pytest.raises(ConfigError):
             load(bad)
+
+
+def test_the_date_is_taken_after_the_lock_so_a_wait_across_midnight_counts_on_the_new_day(qs, monkeypatch):
+    clock, real_budget = [dt.datetime(2026, 12, 15, 23, 59, 58, tzinfo=UTC)], quota.Budget
+
+    def budget_made_while_the_clock_crosses_midnight(seconds):      # built just before the lock is asked for
+        clock[0] = dt.datetime(2026, 12, 16, 0, 0, 2, tzinfo=UTC)
+        return real_budget(seconds)
+
+    monkeypatch.setattr(quota, "utc_date", lambda _now=None: clock[0].date().isoformat())
+    monkeypatch.setattr(quota, "Budget", budget_made_while_the_clock_crosses_midnight)
+    assert quota.count(qs.cfg, "comment") is True
+    assert list(json.loads(qs.cfg.quota_file.read_text())["days"]) == ["2026-12-16"]

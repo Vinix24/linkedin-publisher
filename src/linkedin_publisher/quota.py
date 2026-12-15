@@ -5,11 +5,11 @@ package counts: per UTC date, in total and per kind, in ``cfg.quota_file``. A ca
 (an attempt counts, also when it fails); main-token calls are another app and do not count. The counter never
 stops a call: ``beschikbaar_voor_overig = daily_limit - posting_reserve - used_by_other``, never below 0.
 
-The rewrite is a temporary file and ``os.replace``, under a short lock of its own (the mechanism of ``writelock``,
-not its lock: a read must not wait behind a long publish). A counter that cannot be read or written is reported on
-stderr and the call goes on: a failing gauge must not stop a post."""
+The rewrite is a temporary file (synced) and ``os.replace``, under a short lock of its own: a read must not wait behind
+a long publish. A counter that cannot be read or written is reported on stderr and the call goes on."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -48,6 +48,20 @@ def _whole(value: Any, where: str) -> int:
     return value
 
 
+def _read_day(date: str, day: Any) -> dict[str, Any]:
+    """One day, or QuotaUnreadable: not a YYYY-MM-DD date, an unknown kind, a bad number, or kinds not adding to total."""
+    if dt.date.fromisoformat(date).isoformat() != date:
+        raise QuotaUnreadable(f"{date!r} is not a UTC date (YYYY-MM-DD)")
+    out = _empty_day()
+    out["total"] = _whole(day["total"], f"{date} total")
+    if set(day["kinds"]) - set(KINDS):
+        raise QuotaUnreadable(f"{date} has kinds we do not count")
+    out["kinds"].update({kind: _whole(n, f"{date} {kind}") for kind, n in day["kinds"].items()})
+    if sum(out["kinds"].values()) != out["total"]:
+        raise QuotaUnreadable(f"{date}: the kinds do not add up to the total")
+    return out
+
+
 def _load(path: Path) -> dict[str, dict[str, Any]]:
     """The days in the file. No file: no days. Anything that is not a counter raises QuotaUnreadable."""
     try:
@@ -62,21 +76,27 @@ def _load(path: Path) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for date, day in days.items():
         try:
-            dt.date.fromisoformat(date)
-            out[date] = _empty_day()
-            out[date]["total"] = _whole(day["total"], f"{date} total")
-            out[date]["kinds"].update({kind: _whole(n, f"{date} {kind}") for kind, n in day["kinds"].items()})
+            out[date] = _read_day(date, day)
         except (ValueError, TypeError, KeyError, AttributeError) as exc:    # QuotaUnreadable is a ValueError too
             raise QuotaUnreadable(f"{path}: day {date!r} is not a counter ({exc!r})") from exc
     return out
+
+
+def _fsync_dir(folder: Path) -> None:
+    with contextlib.suppress(OSError), os.fdopen(os.open(folder, os.O_RDONLY)) as handle:  # vnx-silent-except: rename only
+        os.fsync(handle.fileno())
 
 
 def _write(path: Path, days: dict[str, dict[str, Any]]) -> None:
     """Whole file or old file: a temporary file next to it, then a rename over the original."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(json.dumps({"days": days}, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"days": days}, indent=2, sort_keys=True, allow_nan=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())           # the bytes are on disk before the rename makes them the counter
         os.replace(tmp, path)
+        _fsync_dir(path.parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -87,10 +107,12 @@ def count(cfg: Config, kind: str, now: dt.datetime | None = None) -> bool:
     when the counter could not be updated (the call goes on). An unknown kind raises ValueError."""
     if kind not in KINDS:
         raise ValueError(f"unknown kind of call: {kind!r}")
-    today = utc_date(now)
-    first = dt.date.fromisoformat(today) - dt.timedelta(days=KEEP_DAYS - 1)
+    if now is not None:
+        utc_date(now)           # a time without a zone is refused before the lock, not after waiting for it
     try:
         with write_lock(cfg.quota_file.with_suffix(".lock"), budget=Budget(LOCK_WAIT_SECONDS)):
+            today = utc_date(now)       # the date is taken once the lock is ours: a wait may have crossed midnight
+            first = dt.date.fromisoformat(today) - dt.timedelta(days=KEEP_DAYS - 1)
             days = _load(cfg.quota_file)
             day = days.setdefault(today, _empty_day())
             day["total"] += 1

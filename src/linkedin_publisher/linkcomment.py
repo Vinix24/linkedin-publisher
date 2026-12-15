@@ -14,9 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import requests
 
-from . import api, claims, links, writelock
+from . import api, claims, links, transport, writelock
 from . import postqueue as queue
 from .api import PublisherError, PublishUncertain, refuse_in_a_test_run
 from .config import Config
@@ -125,7 +124,7 @@ def community_token(cfg: Config) -> tuple[dict[str, str], dict[str, Any]]:
         tokens = api.ensure_access_token(cfg, creds, api.read_tokens(cfg, "community"), say, "community")
     except KeyError as exc:             # a refresh answer without an access token
         raise PublisherError(f"the community token cannot be used: {exc} is missing") from exc
-    except (PublisherError, requests.RequestException, ValueError, OSError) as exc:
+    except (PublisherError, transport.RequestException, ValueError, OSError) as exc:
         raise PublisherError(f"the community token cannot be used: {exc}") from exc
     if not tokens.get("access_token") or not tokens.get("author_urn"):
         raise PublisherError(f"the community token file has no access_token or author_urn. "

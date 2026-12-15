@@ -11,9 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-import requests
 
-from . import api, approval, claims, frontmatter, writelock
+from . import api, approval, claims, frontmatter, transport, writelock
 from . import postqueue as queue
 from .api import PublisherError, PublishUncertain
 from .config import Config
@@ -67,7 +66,7 @@ def place(cfg: Config, post: queue.Post, post_urn: str, record_path: Path, log, 
     try:
         creds = api.load_credentials(cfg, "community")
         tokens = api.ensure_access_token(cfg, creds, api.read_tokens(cfg, "community"), log, "community")
-    except (PublisherError, requests.RequestException, ValueError, OSError) as exc:
+    except (PublisherError, transport.RequestException, ValueError, OSError) as exc:
         return _failed(cfg, post, record_path, log, alert, f"the comment was not sent: {exc}")
     queue.write_receipt(cfg, "comment-attempt", post)
     try:

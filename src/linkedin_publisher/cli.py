@@ -15,10 +15,9 @@ import time
 from pathlib import Path
 from typing import Callable, Iterator
 
-import requests
 
 from . import (__version__, api, approval, checks, claims, cloud, dma, firstcomment, linkcomment, littletext,
-               measures, precheck, postqueue as queue, queuelist, quota, reschedule, schedule, templates, writelock)
+               measures, precheck, postqueue as queue, queuelist, quota, reschedule, schedule, templates, transport, writelock)
 from .config import DEFAULT_CONFIG_NAME, Config, ConfigError, load_config
 
 TOKEN_WARN_DAYS = 7
@@ -981,12 +980,12 @@ def cmd_queue(cfg: Config, as_json: bool) -> int:
 
 
 def cmd_quota(cfg: Config) -> int:
-    """The call counter of the community token, as one JSON document. Reads only: no network, no lock. An
-    unreadable counter is an error object and exit 1, never an empty count."""
+    """The community-token call counter as JSON; reads only. An unreadable counter is an error object and exit 1."""
     try:
         print(json.dumps(quota.status(cfg), indent=2))
     except quota.QuotaUnreadable as exc:
-        print(json.dumps({"status": "error", "error": str(exc)}))
+        # beschikbaar_voor_overig is 0, never an estimate, when the counter cannot be read
+        print(json.dumps({"status": "error", "error": str(exc), "beschikbaar_voor_overig": 0}))
         return 1
     return 0
 
@@ -1338,7 +1337,7 @@ def main(argv: list[str] | None = None) -> int:
         if command == "comment":
             linkcomment.error_line(str(exc))
         return 1
-    except requests.RequestException as exc:
+    except transport.RequestException as exc:
         print(f"ERROR: could not reach LinkedIn: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:      # after RequestException, which is an OSError too

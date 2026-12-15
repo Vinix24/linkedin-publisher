@@ -97,11 +97,11 @@ def test_payload_and_url():
 def test_place_comment_sends_headers_and_reads_the_id(cfg, monkeypatch, allow_linkedin_send_under_test):
     seen = {}
 
-    def post(url, headers, json, timeout):
+    def post(_session, _method, url, headers, json, timeout):
         seen.update(url=url, headers=headers, body=json)
         return answer(201, {"x-restli-id": "99"})
 
-    monkeypatch.setattr(api.requests, "post", post)
+    monkeypatch.setattr(api.requests.Session, "request", post)
     assert api.place_comment(cfg, CREDS, COMMUNITY_TOKENS, POST_URN, "Hi") == "99"
     assert urllib.parse.unquote(seen["url"]).endswith("urn:li:share:1/comments")
     assert seen["headers"]["LinkedIn-Version"] == cfg.api_version
@@ -115,7 +115,7 @@ def test_place_comment_sends_headers_and_reads_the_id(cfg, monkeypatch, allow_li
     (answer(503), True), (answer(201), True),
 ])
 def test_place_comment_answers(cfg, monkeypatch, reply, uncertain, allow_linkedin_send_under_test):
-    monkeypatch.setattr(api.requests, "post", lambda *_a, **_k: reply)
+    monkeypatch.setattr(api.requests.Session, "request", lambda *_a, **_k: reply)
     with pytest.raises(api.PublisherError) as caught:
         api.place_comment(cfg, CREDS, COMMUNITY_TOKENS, POST_URN, "Hi")
     assert isinstance(caught.value, api.PublishUncertain) is uncertain

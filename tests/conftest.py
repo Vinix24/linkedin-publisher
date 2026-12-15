@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 import pytest
 from requests.adapters import HTTPAdapter
 
-from linkedin_publisher import api, cli
+from linkedin_publisher import api, cli, transport
 from linkedin_publisher.config import CONFIG_ENV, load_config
 
 CONFIG = """\
@@ -110,6 +110,12 @@ def no_real_setup(monkeypatch, tmp_path_factory):
     for name in (CONFIG_ENV, "LINKEDIN_API_VERSION", *(k for keys in api.CREDENTIAL_KEYS.values() for k in keys)):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+
+@pytest.fixture(autouse=True)
+def _api_requests(monkeypatch):
+    """Tests patch requests as ``api.requests``; the package itself reaches it only in transport.py."""
+    monkeypatch.setattr(api, "requests", transport.requests, raising=False)
 
 
 @pytest.fixture
