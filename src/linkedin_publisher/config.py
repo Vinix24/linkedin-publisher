@@ -102,6 +102,12 @@ class Config:
     portability_scopes: str = PORTABILITY_SCOPE
     portability_domains: tuple[str, ...] = ()
     pages: dict[str, str] = field(default_factory=dict)     # page name -> organization URN
+    quota_daily_limit: int = 100
+    quota_posting_reserve: int = 50
+
+    @property
+    def quota_file(self) -> Path:
+        return self.lock_file.parent / ".community-quota.json"
 
 
 def find_config(explicit: str | None) -> Path | None:
@@ -261,6 +267,16 @@ def _comment_delay(community: dict) -> int:
         raise ConfigError(f"community.comment_delay: {exc}") from exc
 
 
+def _quota(data: object) -> tuple[int, int]:
+    if data is not None and not isinstance(data, dict):
+        raise ConfigError("quota must be a table, for example [quota]")
+    limit, reserve = ((data or {}).get(key, default) for key, default in (("daily_limit", 100), ("posting_reserve", 50)))
+    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (limit, reserve)) or reserve > limit:
+        raise ConfigError("quota.daily_limit and quota.posting_reserve must be whole numbers, 0 or more, "
+                          "with posting_reserve at most daily_limit")
+    return limit, reserve
+
+
 def load_config(explicit: str | None = None) -> Config:
     path = find_config(explicit)
     data: dict = {}
@@ -309,6 +325,7 @@ def load_config(explicit: str | None = None) -> Config:
     if portability is not None and not isinstance(portability, dict):
         raise ConfigError("portability must be a table, for example [portability]")
     portability_scopes, portability_domains = _portability(portability or {})
+    quota_limit, quota_reserve = _quota(data.get("quota"))
     pages = _pages(data.get("pages", {}), community)
     scopes = _community_scopes(community or {})
     if pages and PAGE_SCOPE not in scopes.split():
@@ -362,4 +379,6 @@ def load_config(explicit: str | None = None) -> Config:
         portability_tokens_file=portability_tokens_file,
         portability_scopes=portability_scopes,
         portability_domains=portability_domains,
+        quota_daily_limit=quota_limit,
+        quota_posting_reserve=quota_reserve,
     )

@@ -6,7 +6,9 @@ import urllib.parse
 from types import SimpleNamespace
 
 import pytest
+import requests
 from conftest import CREDS, TOKENS, Setup
+from requests.adapters import HTTPAdapter
 
 from linkedin_publisher import api, approval, claims, cli, firstcomment, littletext
 from linkedin_publisher import postqueue as queue
@@ -35,7 +37,7 @@ def community_setup(tmp_path, monkeypatch, extra=""):
     monkeypatch.setattr(api, "load_credentials", lambda _cfg, app="main": CREDS)
     monkeypatch.setattr(api, "read_tokens", lambda _cfg, app="main": COMMUNITY_TOKENS if app == "community" else TOKENS)
     monkeypatch.setattr(api, "ensure_access_token", lambda _cfg, _creds, tokens, *_a: tokens)
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         setup.sent.append((urn, text)) or "777")
     return setup
 
@@ -97,12 +99,16 @@ def test_payload_and_url():
 def test_place_comment_sends_headers_and_reads_the_id(cfg, monkeypatch, allow_linkedin_send_under_test):
     seen = {}
 
-    def post(url, headers, json, timeout):
-        seen.update(url=url, headers=headers, body=json)
-        return answer(201, {"x-restli-id": "99"})
+    def send(_adapter, request, **_kw):       # under HTTPAdapter.send: a plain session instead of the counting one fails
+        seen.update(url=request.url, headers=request.headers, body=json.loads(request.body))
+        reply = requests.Response()
+        reply.status_code, reply.url, reply.request = 201, request.url, request
+        reply.headers["x-restli-id"], reply._content, reply._content_consumed = "99", b"{}", True
+        return reply
 
-    monkeypatch.setattr(api.requests, "post", post)
-    assert api.place_comment(cfg, CREDS, COMMUNITY_TOKENS, POST_URN, "Hi") == "99"
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    monkeypatch.setattr(api, "read_tokens", lambda _cfg, app="main": COMMUNITY_TOKENS)     # the guard learns the token here
+    assert api.place_comment(cfg, CREDS, api.read_tokens(cfg, "community"), POST_URN, "Hi") == "99"
     assert urllib.parse.unquote(seen["url"]).endswith("urn:li:share:1/comments")
     assert seen["headers"]["LinkedIn-Version"] == cfg.api_version
     assert seen["headers"]["X-Restli-Protocol-Version"] == "2.0.0"
@@ -115,7 +121,7 @@ def test_place_comment_sends_headers_and_reads_the_id(cfg, monkeypatch, allow_li
     (answer(503), True), (answer(201), True),
 ])
 def test_place_comment_answers(cfg, monkeypatch, reply, uncertain, allow_linkedin_send_under_test):
-    monkeypatch.setattr(api.requests, "post", lambda *_a, **_k: reply)
+    monkeypatch.setattr(api.requests.Session, "request", lambda *_a, **_k: reply)
     with pytest.raises(api.PublisherError) as caught:
         api.place_comment(cfg, CREDS, COMMUNITY_TOKENS, POST_URN, "Hi")
     assert isinstance(caught.value, api.PublishUncertain) is uncertain
@@ -165,7 +171,7 @@ def test_comment_retry_places_a_failed_comment_and_then_refuses(comments, monkey
     monkeypatch.setattr(api, "place_comment", raising(api.PublisherError("503")))
     comments.run("publish", "--post", "--file", str(with_comment(comments)))
     published = comments.cfg.published_dir / "a.md"
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         comments.sent.append((urn, text)) or "888")
     assert comments.run("publish", "--comment-retry", "--file", str(published)) == 0
     assert comments.sent == [(POST_URN, COMMENT)]
@@ -286,7 +292,7 @@ def test_the_comment_follows_the_post_when_the_name_is_taken(comments, monkeypat
     published = comments.cfg.published_dir
     assert (published / "a-2.md").exists() and (published / "a-2.comment.md").exists()
     assert not (published / "a.comment.md").exists()
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         comments.sent.append((urn, text)) or "888")
     assert comments.run("publish", "--comment-retry", "--file", str(published / "a-2.md")) == 0
     assert comments.sent == [(POST_URN, COMMENT)]
@@ -330,7 +336,7 @@ def test_comment_retry_refuses_an_unapproved_comment_when_approval_is_required(t
     assert setup.run("publish", "--post", "--file", str(path)) == 0
     published = setup.cfg.published_dir / "a.md"
     queue.comment_path_for(published).write_text("A changed comment\n", encoding="utf-8")
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         setup.sent.append((urn, text)) or "888")
     assert setup.run("publish", "--comment-retry", "--file", str(published)) == 1
     assert setup.sent == []
@@ -342,7 +348,7 @@ def test_comment_retry_refuses_an_unapproved_comment_when_approval_is_required(t
 def failed_post(comments, monkeypatch):
     monkeypatch.setattr(api, "place_comment", raising(api.PublisherError("503")))
     comments.run("publish", "--post", "--file", str(with_comment(comments)))
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         comments.sent.append((urn, text)) or "888")
     return comments.cfg.published_dir / "a.md"
 
@@ -367,7 +373,7 @@ def test_comment_retry_leaves_a_claim_after_placing_and_releases_it_after_a_fail
     monkeypatch.setattr(api, "place_comment", raising(api.PublisherError("503 again")))
     assert comments.run("publish", "--comment-retry", "--file", str(published)) == 1
     assert not claims.exists(comments.cfg, ckey)
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         comments.sent.append((urn, text)) or "888")
     assert comments.run("publish", "--comment-retry", "--file", str(published)) == 0
     assert claims.exists(comments.cfg, ckey)

@@ -16,9 +16,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
-import requests
 
-from . import api
+from . import api, transport
 from .config import Config
 
 API_BASE = "https://api.linkedin.com/rest"
@@ -146,8 +145,8 @@ def get_json(url: str, tokens: dict[str, Any], params: dict[str, Any]) -> tuple[
 
     A 404 whose answer says "No data found" is the reason NO_DATA. Any other 404 is ``http_404``."""
     try:
-        resp = requests.get(url, headers=headers(tokens), params=params, timeout=TIMEOUT)
-    except requests.RequestException:
+        resp = transport.send("get", url, headers=headers(tokens), params=params, timeout=TIMEOUT)
+    except transport.RequestException:
         return None, "network_error"
     if resp.status_code == 404:
         return None, NO_DATA if is_no_data_answer(resp) else "http_404"

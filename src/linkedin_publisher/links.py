@@ -20,8 +20,8 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import requests
 
+from . import transport
 from .api import PublisherError
 
 POST_URN = re.compile(r"urn:li:(activity|ugcPost|share):([0-9]+)")
@@ -154,7 +154,7 @@ def resolve_short_link(value: str, fetch: Fetch) -> str:
 def follow_redirect(url: str) -> str | None:
     """The fetcher for resolve_short_link: one GET that does not follow the redirect. It sends nothing."""
     try:
-        resp = requests.get(url, allow_redirects=False, timeout=15)
-    except requests.RequestException as exc:
+        resp = transport.send("get", url, allow_redirects=False, timeout=15)
+    except transport.RequestException as exc:
         raise LinkError(f"could not open {url}: {exc}") from exc
     return resp.headers.get("Location") if resp.is_redirect else None

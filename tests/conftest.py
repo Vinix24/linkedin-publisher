@@ -1,5 +1,6 @@
 import datetime as dt
 import http.server
+import inspect
 import json
 import sys
 import threading
@@ -8,9 +9,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
+import requests
 from requests.adapters import HTTPAdapter
 
-from linkedin_publisher import api, cli
+from linkedin_publisher import api, cli, transport
 from linkedin_publisher.config import CONFIG_ENV, load_config
 
 CONFIG = """\
@@ -103,6 +105,75 @@ def no_request_leaves_this_machine(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def community_token_only_through_the_counter(monkeypatch):
+    """A sending with a community token that skips transport.CountingAdapter fails the test (checked in HTTPAdapter.send
+    and Session.send). A community token is known from where the package gets it: read_tokens (also a test's own
+    replacement of it), _token_payload and write_tokens for the community app, and community_session.
+    A test replaces api.read_tokens only with MonkeyPatch.setattr; other forms fail the source rule in test_quota.py."""
+    seen: set[str] = set()
+    real_session, real_payload, real_write = transport.community_session, api._token_payload, api.write_tokens
+
+    def know(tokens):
+        seen.add(f"Bearer {tokens['access_token']}") if isinstance(tokens, dict) and tokens.get("access_token") else None
+
+    wrappers: list = []   # the wrappers recording() made, known by identity: a copied attribute proves nothing
+
+    def recording(read):
+        def read_tokens(cfg, *args, **kwargs):
+            tokens = read(cfg, *args, **kwargs)
+            if "community" in (*args, kwargs.get("app")):
+                know(tokens)
+            return tokens
+        wrappers.append(read_tokens)
+        return read_tokens
+
+    def token_payload(resp, app):
+        payload = real_payload(resp, app)
+        know(payload) if app == "community" else None
+        return payload
+
+    def write_tokens(cfg, data, app="main"):
+        know(data) if app == "community" else None
+        return real_write(cfg, data, app)
+
+    def community_session(cfg, kind, authorization):
+        seen.add(authorization)
+        return real_session(cfg, kind, authorization)
+
+    real_setattr, class_setattr = monkeypatch.setattr, pytest.MonkeyPatch.setattr
+    notset = inspect.signature(class_setattr).parameters["value"].default
+
+    def setattr_(self, target, name, value=notset, raising=True):   # any MonkeyPatch, any call form
+        result = class_setattr(self, target, name, value, raising)   # pytest resolves the target its own way
+        if not any(api.read_tokens is w for w in wrappers) and callable(api.read_tokens):
+            class_setattr(self, api, name="read_tokens", value=recording(api.read_tokens))   # undo() keeps the order
+        return result
+
+    def check(adapter, request):
+        if request.headers.get("Authorization") in seen and not isinstance(adapter, transport.CountingAdapter):
+            raise AssertionError(f"a community token was sent through {type(adapter).__name__}, not "
+                                 f"transport.CountingAdapter: the day counter would not see {request.method} {request.url}")
+
+    real_adapter_send, real_session_send = HTTPAdapter.send, requests.Session.send
+
+    def adapter_send(adapter, request, *args, **kwargs):
+        check(adapter, request)
+        return real_adapter_send(adapter, request, *args, **kwargs)
+
+    def session_send(session, request, **kwargs):
+        check(session.get_adapter(request.url), request)
+        return real_session_send(session, request, **kwargs)
+
+    real_setattr(api, "read_tokens", recording(api.read_tokens))
+    real_setattr(api, "_token_payload", token_payload)
+    real_setattr(api, "write_tokens", write_tokens)
+    real_setattr(pytest.MonkeyPatch, "setattr", setattr_)
+    real_setattr(transport, "community_session", community_session)
+    real_setattr(requests.Session, "send", session_send)
+    real_setattr(HTTPAdapter, "send", adapter_send)
+
+
+@pytest.fixture(autouse=True)
 def no_real_setup(monkeypatch, tmp_path_factory):
     """No test reads a real config, .env or token file. Without --config the tool reads
     $LINKEDIN_PUBLISHER_CONFIG and then ./publisher.toml, and credentials in the environment win
@@ -110,6 +181,12 @@ def no_real_setup(monkeypatch, tmp_path_factory):
     for name in (CONFIG_ENV, "LINKEDIN_API_VERSION", *(k for keys in api.CREDENTIAL_KEYS.values() for k in keys)):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+
+
+@pytest.fixture(autouse=True)
+def _api_requests(monkeypatch):
+    """Tests patch requests as ``api.requests``; the package itself reaches it only in transport.py."""
+    monkeypatch.setattr(api, "requests", transport.requests, raising=False)
 
 
 @pytest.fixture
@@ -259,9 +336,9 @@ def linkedin_must_stay_silent(monkeypatch):
     def forbidden(*_a, **_kw):
         raise AssertionError("the LinkedIn API must not be called")
 
-    for name in ("publish", "load_credentials", "read_tokens", "ensure_access_token",
-                 "verify_online", "authorize"):
+    for name in ("publish", "load_credentials", "ensure_access_token", "verify_online", "authorize"):
         monkeypatch.setattr(api, name, forbidden)
+    monkeypatch.setattr(api, "read_tokens", forbidden)
     real = requests.Session.request
 
     def only_local(self, method, url, *args, **kwargs):

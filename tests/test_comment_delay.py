@@ -20,7 +20,7 @@ def make(tmp_path, monkeypatch, community=""):
     monkeypatch.setattr(api, "load_credentials", lambda _cfg, app="main": CREDS)
     monkeypatch.setattr(api, "read_tokens", lambda _cfg, app="main": COMMUNITY_TOKENS if app == "community" else TOKENS)
     monkeypatch.setattr(api, "ensure_access_token", lambda _cfg, _creds, tokens, *_a: tokens)
-    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None:
+    monkeypatch.setattr(api, "place_comment", lambda _c, _cr, _t, urn, text, url=None, kind="comment":
                         setup.sent.append((urn, text)) or "777")
     return setup
 
@@ -170,7 +170,7 @@ def test_the_claim_lets_exactly_one_of_two_runs_place_the_comment(delayed, monke
     scheduled_post(delayed)
     inner = []
 
-    def slow_place(_c, _cr, _t, urn, text, url=None):
+    def slow_place(_c, _cr, _t, urn, text, url=None, kind="comment"):
         delayed.sent.append((urn, text))
         if not inner:
             inner.append(firstcomment.sweep(delayed.cfg, dt.datetime.now() + dt.timedelta(minutes=31),

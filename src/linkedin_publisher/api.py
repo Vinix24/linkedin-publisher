@@ -13,8 +13,8 @@ import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
-import requests
 
+from . import transport
 from .config import PAGE_SCOPE, Config
 
 AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
@@ -188,9 +188,9 @@ def check_same_account(cfg: Config, community_name: str, log: Log) -> None:
     main_token = (json.loads(cfg.tokens_file.read_text(encoding="utf-8")).get("access_token")
                   if cfg.tokens_file.exists() and community_name else None)
     try:
-        who = requests.get(USERINFO_URL, headers={"Authorization": f"Bearer {main_token}"},
+        who = transport.send("get", USERINFO_URL, headers={"Authorization": f"Bearer {main_token}"},
                            timeout=30) if main_token else None
-    except requests.RequestException:
+    except transport.RequestException:
         who = None
     if who is None or who.status_code != 200:
         log("The account could not be cross-checked against the main token.")
@@ -257,7 +257,7 @@ def authorize(cfg: Config, log: Log = print, app: str = "main") -> str:
     if not result.get("code"):
         raise PublisherError("No authorization code received.")
 
-    resp = requests.post(TOKEN_URL, data={
+    resp = transport.send("post", TOKEN_URL, data={
         "grant_type": "authorization_code", "code": result["code"],
         "redirect_uri": redirect_uri,
         "client_id": client_id, "client_secret": client_secret,
@@ -290,8 +290,11 @@ def _token_payload(resp: Any, app: str) -> dict[str, Any]:
 
 def _identify(cfg: Config, app: str, payload: dict[str, Any], log: Log) -> str:
     community = app == "community"
-    who = requests.get(ME_URL if community else USERINFO_URL,
-                       headers={"Authorization": f"Bearer {payload['access_token']}"}, timeout=30)
+    headers = {"Authorization": f"Bearer {payload['access_token']}"}
+    if community:
+        who = transport.community_call(cfg, "verify", "get", ME_URL, headers=headers, timeout=30)
+    else:
+        who = transport.send("get", USERINFO_URL, headers=headers, timeout=30)
     if who.status_code != 200:
         raise PublisherError(f"{'/v2/me' if community else 'userinfo'} failed (HTTP {who.status_code}). "
                              + ("Does the community app have the r_basicprofile scope?" if community else
@@ -345,7 +348,7 @@ def ensure_access_token(cfg: Config, creds: dict[str, str], tokens: dict[str, An
         raise PublisherError("The access token has expired or expires within a day, and there is "
                              f"no refresh token. Run '{auth_command(app)}' again.")
     client_id, client_secret = client_pair(creds, app)
-    resp = requests.post(TOKEN_URL, data={
+    resp = transport.send("post", TOKEN_URL, data={
         "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"],
         "client_id": client_id, "client_secret": client_secret,
     }, timeout=30)
@@ -386,20 +389,22 @@ def build_post_payload(author: str, commentary: str, media_urn: str | None = Non
     return payload
 
 
-def upload_image(session: requests.Session, author: str, image_path: Path) -> str:
+UPLOAD_HEADERS = {"Content-Type": None, "LinkedIn-Version": None, "X-Restli-Protocol-Version": None}
+
+
+def upload_image(session: transport.Session, author: str, image_path: Path) -> str:
     init = session.post(f"{IMAGES_URL}?action=initializeUpload",
                         json={"initializeUploadRequest": {"owner": author}}, timeout=60)
     if init.status_code not in (200, 201):
         raise PublisherError(f"Starting the image upload failed ({init.status_code}): {init.text}")
     value = init.json()["value"]
-    put = requests.put(value["uploadUrl"], data=image_path.read_bytes(),
-                       headers={"Authorization": session.headers["Authorization"]}, timeout=180)
+    put = session.put(value["uploadUrl"], data=image_path.read_bytes(), headers=UPLOAD_HEADERS, timeout=180)
     if put.status_code not in (200, 201):
         raise PublisherError(f"Uploading the image failed ({put.status_code}): {put.text}")
     return str(value["image"])
 
 
-def wait_until_available(session: requests.Session, status_url: str, kind: str,
+def wait_until_available(session: transport.Session, status_url: str, kind: str,
                          ready_seconds: int, poll_seconds: float) -> None:
     """Poll a video or document until LinkedIn reports AVAILABLE.
 
@@ -422,7 +427,7 @@ def wait_until_available(session: requests.Session, status_url: str, kind: str,
         time.sleep(poll_seconds)
 
 
-def upload_video(session: requests.Session, author: str, video_path: Path,
+def upload_video(session: transport.Session, author: str, video_path: Path,
                  videos_url: str = VIDEOS_URL, ready_seconds: int = VIDEO_READY_SECONDS,
                  poll_seconds: float = VIDEO_POLL_SECONDS) -> str:
     """Upload an MP4 and wait until LinkedIn has processed it. Returns the video URN.
@@ -446,7 +451,7 @@ def upload_video(session: requests.Session, author: str, video_path: Path,
         for number, part in enumerate(value["uploadInstructions"], start=1):
             first, last = int(part["firstByte"]), int(part["lastByte"])
             fh.seek(first)
-            put = requests.put(part["uploadUrl"], data=fh.read(last - first + 1),
+            put = transport.send("put", part["uploadUrl"], data=fh.read(last - first + 1),
                                headers={"Content-Type": "application/octet-stream"}, timeout=300)
             if put.status_code not in (200, 201):
                 raise PublisherError(f"Uploading video part {number} failed ({put.status_code}): {put.text}")
@@ -467,7 +472,7 @@ def upload_video(session: requests.Session, author: str, video_path: Path,
     return video_urn
 
 
-def upload_document(session: requests.Session, author: str, document_path: Path,
+def upload_document(session: transport.Session, author: str, document_path: Path,
                     documents_url: str = DOCUMENTS_URL, ready_seconds: int = DOCUMENT_READY_SECONDS,
                     poll_seconds: float = DOCUMENT_POLL_SECONDS) -> str:
     """Upload a PDF and wait until LinkedIn has processed it. Returns the document URN.
@@ -482,8 +487,7 @@ def upload_document(session: requests.Session, author: str, document_path: Path,
         raise PublisherError(f"Starting the document upload failed ({init.status_code}): {init.text}")
     value = init.json()["value"]
     document_urn = str(value["document"])
-    put = requests.put(value["uploadUrl"], data=document_path.read_bytes(),
-                       headers={"Authorization": session.headers["Authorization"]}, timeout=300)
+    put = session.put(value["uploadUrl"], data=document_path.read_bytes(), headers=UPLOAD_HEADERS, timeout=300)
     if put.status_code not in (200, 201):
         raise PublisherError(f"Uploading the document failed ({put.status_code}): {put.text}")
 
@@ -507,9 +511,10 @@ def publish(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], commenta
             f"unescaped reserved character ({', '.join(sorted(set(leftover)))}), not sent")
 
     refuse_in_a_test_run()
-    session = requests.Session()
+    bearer = f"Bearer {tokens['access_token']}"
+    session = transport.community_session(cfg, "page_post", bearer) if author else transport.plain_session()
     session.headers.update({
-        "Authorization": f"Bearer {tokens['access_token']}",
+        "Authorization": bearer,
         "LinkedIn-Version": api_version(cfg, creds),
         "X-Restli-Protocol-Version": "2.0.0",
         "Content-Type": "application/json",
@@ -527,7 +532,7 @@ def publish(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], commenta
         resp = session.post(posts_url,
                             json=build_post_payload(author, commentary, media_urn, alt_text, title),
                             timeout=60)
-    except requests.RequestException as exc:
+    except transport.RequestException as exc:
         raise PublishUncertain(f"No clear answer from LinkedIn ({exc}). The post may be live.") from exc
     if resp.status_code == 426:
         raise PublisherError(f"LinkedIn no longer accepts API version {api_version(cfg, creds)}. "
@@ -547,7 +552,7 @@ def publish(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], commenta
     return urn
 
 
-def _post_id(resp: requests.Response) -> str:
+def _post_id(resp: transport.Response) -> str:
     """The id of the new post in a successful answer, or "" when there is none that can be used.
 
     The header wins. In the body only a JSON object with a non-empty string ``id`` counts. A body
@@ -649,14 +654,14 @@ def comment_headers(cfg: Config, creds: dict[str, str], tokens: dict[str, Any]) 
 
 
 def place_comment(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], post_urn: str, text: str,
-                  url: str | None = None) -> str:
+                  url: str | None = None, kind: str = "comment") -> str:
     """Comment on a post with the community token. Returns the comment id.
 
     Every answer that is neither a success nor a clear refusal raises PublishUncertain: the
     comment may be there, and the caller never sends it a second time by itself."""
     refuse_in_a_test_run()
     return _send_comment(cfg, creds, tokens, url or comments_url(post_urn),
-                         build_comment_payload(tokens["author_urn"], post_urn, text))
+                         build_comment_payload(tokens["author_urn"], post_urn, text), kind)
 
 
 def place_reply(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], activity_urn: str,
@@ -669,10 +674,11 @@ def place_reply(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], acti
 
 
 def _send_comment(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], url: str,
-                  payload: dict[str, Any]) -> str:
+                  payload: dict[str, Any], kind: str = "comment") -> str:
     try:
-        resp = requests.post(url, headers=comment_headers(cfg, creds, tokens), json=payload, timeout=60)
-    except requests.RequestException as exc:
+        resp = transport.community_call(cfg, kind, "post", url, headers=comment_headers(cfg, creds, tokens),
+                              json=payload, timeout=60)
+    except transport.RequestException as exc:
         raise PublishUncertain(f"No clear answer from LinkedIn ({exc}). The comment may be there.") from exc
     if resp.status_code == 426:
         raise PublisherError(f"LinkedIn no longer accepts API version {api_version(cfg, creds)}. "
@@ -696,7 +702,8 @@ def read_comments(cfg: Config, creds: dict[str, str], tokens: dict[str, Any], ta
     every page. It sends nothing, and still refuses in a test run: it carries the token."""
     refuse_in_a_test_run()
     url, headers = comments_url(target_urn), comment_headers(cfg, creds, tokens)
-    return collect_comments(lambda start: requests.get(url, headers=headers, params={"start": start}, timeout=60))
+    return collect_comments(lambda start: transport.community_call(cfg, "read_comments", "get", url, headers=headers,
+                                                         params={"start": start}, timeout=60))
 
 
 def collect_comments(get_page: Callable[[int], Any]) -> list[Any]:
@@ -709,7 +716,7 @@ def collect_comments(get_page: Callable[[int], Any]) -> list[Any]:
     for _page in range(COMMENT_PAGES):
         try:
             resp = get_page(len(found))
-        except requests.RequestException as exc:
+        except transport.RequestException as exc:
             raise PublishUncertain(f"No clear answer from LinkedIn while reading the comments ({exc}).") from exc
         if 400 <= resp.status_code < 500:
             raise PublisherError(f"LinkedIn refused to list the comments ({resp.status_code}): {resp.text}")
@@ -732,7 +739,7 @@ def collect_comments(get_page: Callable[[int], Any]) -> list[Any]:
 def verify_online(cfg: Config) -> str:
     """Read-only check that the stored token works. Posts nothing."""
     tokens = read_tokens(cfg)
-    resp = requests.get(USERINFO_URL, headers={"Authorization": f"Bearer {tokens['access_token']}"},
+    resp = transport.send("get", USERINFO_URL, headers={"Authorization": f"Bearer {tokens['access_token']}"},
                         timeout=30)
     if resp.status_code == 401:
         raise PublisherError("LinkedIn rejects the token (401). Run 'linkedin-publisher auth' again.")

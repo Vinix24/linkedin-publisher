@@ -237,7 +237,9 @@ def test_a_page_post_owns_its_media(cfg, tmp_path, monkeypatch, kind, author, ow
 
     monkeypatch.setattr(api.requests.Session, "post", post)
     monkeypatch.setattr(api.requests.Session, "get", lambda _s, _url, **_: reply(200, {"status": "AVAILABLE"}))
-    monkeypatch.setattr(api.requests, "put", lambda _url, **_: reply(201, headers={"ETag": '"e1"'}))
+    put = lambda _url, **_: reply(201, headers={"ETag": '"e1"'})  # noqa: E731
+    monkeypatch.setattr(api.requests, "put", put)
+    monkeypatch.setattr(api.requests.Session, "put", lambda _s, url, **kw: put(url, **kw))
     media = tmp_path / "media"
     media.write_bytes(b"x")
     assert api.publish(cfg, CREDS, TOKENS, "Hello", **{kind: media}, author=author) == "urn:li:share:1"
