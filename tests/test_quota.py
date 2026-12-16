@@ -331,6 +331,13 @@ def _is_dict_of(node):
     return (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "vars") or (isinstance(node, ast.Attribute) and node.attr == "__dict__")
 
 
+def _call_may_name_read_tokens(call):
+    """True when the name is anywhere in an argument, or any argument is unpacked (*args, **kwargs)."""
+    args = [*call.args, *(k.value for k in call.keywords)]
+    unpacked = any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords)
+    return unpacked or any(_is_rt(d) for a in args for d in ast.walk(a))
+
+
 def _replaces_read_tokens(source):
     """Line numbers where source replaces read_tokens other than through MonkeyPatch.setattr."""
     hits = []
@@ -341,9 +348,8 @@ def _replaces_read_tokens(source):
             hits.append(n.lineno)
         elif isinstance(n, ast.Call):
             f = n.func
-            args = [*n.args, *(k.value for k in n.keywords)]
             if ((isinstance(f, ast.Name) and f.id == "setattr") or (isinstance(f, ast.Attribute) and f.attr == "setitem")) \
-                    and any(_is_rt(a) for a in args):
+                    and _call_may_name_read_tokens(n):
                 hits.append(n.lineno)
             elif isinstance(f, ast.Attribute) and f.attr == "update" and _is_dict_of(f.value):
                 hits.append(n.lineno)
@@ -351,10 +357,16 @@ def _replaces_read_tokens(source):
 
 
 def _imports_read_tokens(source):
-    return any(isinstance(n, ast.ImportFrom) and any(a.name == "read_tokens" for a in n.names) for n in ast.walk(ast.parse(source)))
+    # A wildcard import hands read_tokens over as a bare name too, so src/ has none at all.
+    return any(isinstance(n, ast.ImportFrom) and any(a.name in ("read_tokens", "*") for a in n.names) for n in ast.walk(ast.parse(source)))
 
 
 CAUGHT = [
+    'setattr(api, *("read_tokens", replacement))',
+    'monkeypatch.setitem(vars(api), *("read_tokens", replacement))',
+    'monkeypatch.setitem(api.__dict__, *("read_tokens", replacement))',
+    "setattr(api, *t)",
+    "monkeypatch.setitem(vars(api), **kw)",
     'monkeypatch.setitem(vars(api), "read_tokens", replacement)',
     'monkeypatch.setitem(api.__dict__, "read_tokens", replacement)',
     'setattr(\n    api,\n    "read_tokens",\n    replacement,\n)',
@@ -383,6 +395,11 @@ def test_the_read_tokens_check_lets_monkeypatch_setattr_through():
 
 def test_the_import_check_sees_read_tokens_imported_as_a_name():
     assert _imports_read_tokens("from linkedin_publisher.api import (\n    read_tokens,\n)")
+
+
+@pytest.mark.parametrize("source", ["from .api import *", "from linkedin_publisher.api import *"])
+def test_the_import_check_sees_a_wildcard_import(source):
+    assert _imports_read_tokens(source)
 
 
 def test_read_tokens_is_replaced_only_through_monkeypatch_setattr_and_never_imported_as_a_name():
