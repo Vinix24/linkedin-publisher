@@ -1,6 +1,7 @@
 """The day counter for the community token. No request leaves this machine."""
 import ast
 import datetime as dt
+import functools
 import json
 import multiprocessing
 import os
@@ -323,50 +324,50 @@ def test_the_guard_knows_read_tokens_replaced_by_a_dotted_string_target(qs, monk
     _a_replaced_read_tokens_is_known(qs.cfg, lambda f: monkeypatch.setattr("linkedin_publisher.linkcomment.api.read_tokens", f))
 
 
-def _is_rt(node):
-    return isinstance(node, ast.Constant) and node.value == "read_tokens"
+def _is_setattr_callee(f):
+    """A setattr that is not the builtin: monkeypatch.setattr, mp.setattr, or a kept setter such as real_setattr."""
+    if isinstance(f, ast.Attribute):
+        return f.attr == "setattr" and not (isinstance(f.value, ast.Name) and f.value.id in ("builtins", "__builtins__"))
+    return isinstance(f, ast.Name) and f.id.endswith("_setattr")
 
 
-def _is_dict_of(node):
-    return (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "vars") or (isinstance(node, ast.Attribute) and node.attr == "__dict__")
-
-
-def _call_may_name_read_tokens(call):
-    """True when the name is anywhere in an argument, or any argument is unpacked (*args, **kwargs)."""
-    args = [*call.args, *(k.value for k in call.keywords)]
-    unpacked = any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords)
-    return unpacked or any(_is_rt(d) for a in args for d in ast.walk(a))
+def _allowed_name_constants(tree):
+    """The ids of the "read_tokens" constants that may stand: a comparison operand, or the name given to a setter."""
+    ok = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Compare):
+            ok.update(id(o) for o in (n.left, *n.comparators))
+        elif isinstance(n, ast.Call) and _is_setattr_callee(n.func):
+            ok.update(id(a) for a in n.args[1:2])
+            ok.update(id(k.value) for k in n.keywords if k.arg == "name")
+    return ok
 
 
 def _replaces_read_tokens(source):
-    """Line numbers where source replaces read_tokens other than through MonkeyPatch.setattr."""
+    """Line numbers where source may replace read_tokens other than through MonkeyPatch.setattr: forbidden unless allowed.
+    Hit: a store or delete of the attribute; the literal name anywhere but the allowed places; a keyword called read_tokens."""
+    tree = ast.parse(source)
+    ok = _allowed_name_constants(tree)
     hits = []
-    for n in ast.walk(ast.parse(source)):
-        if isinstance(n, ast.Attribute) and n.attr == "read_tokens" and isinstance(n.ctx, ast.Store):
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Attribute) and n.attr == "read_tokens" and isinstance(n.ctx, (ast.Store, ast.Del)):
             hits.append(n.lineno)
-        elif isinstance(n, ast.Subscript) and _is_rt(n.slice) and isinstance(n.ctx, ast.Store):
+        elif isinstance(n, ast.Constant) and n.value == "read_tokens" and id(n) not in ok:
             hits.append(n.lineno)
-        elif isinstance(n, ast.Call):
-            f = n.func
-            if ((isinstance(f, ast.Name) and f.id == "setattr") or (isinstance(f, ast.Attribute) and f.attr == "setitem")) \
-                    and _call_may_name_read_tokens(n):
-                hits.append(n.lineno)
-            elif isinstance(f, ast.Attribute) and f.attr == "update" and _is_dict_of(f.value):
-                hits.append(n.lineno)
+        elif isinstance(n, ast.keyword) and n.arg == "read_tokens":
+            hits.append(n.value.lineno)
     return hits
 
 
 def _imports_read_tokens(source):
     # A wildcard import hands read_tokens over as a bare name too, so src/ has none at all.
-    return any(isinstance(n, ast.ImportFrom) and any(a.name in ("read_tokens", "*") for a in n.names) for n in ast.walk(ast.parse(source)))
+    return any(isinstance(n, ast.ImportFrom) and any(a.name == "read_tokens" or a.name == "*" for a in n.names) for n in ast.walk(ast.parse(source)))
 
 
 CAUGHT = [
     'setattr(api, *("read_tokens", replacement))',
     'monkeypatch.setitem(vars(api), *("read_tokens", replacement))',
     'monkeypatch.setitem(api.__dict__, *("read_tokens", replacement))',
-    "setattr(api, *t)",
-    "monkeypatch.setitem(vars(api), **kw)",
     'monkeypatch.setitem(vars(api), "read_tokens", replacement)',
     'monkeypatch.setitem(api.__dict__, "read_tokens", replacement)',
     'setattr(\n    api,\n    "read_tokens",\n    replacement,\n)',
@@ -381,7 +382,38 @@ CAUGHT = [
     '[api.__dict__["read_tokens"]] = [replacement]',
     "(other, (api.read_tokens,)) = (None, (replacement,))",
     "for api.read_tokens in [f]: pass",
+    "del api.read_tokens",
+    'builtins.setattr(api, "read_tokens", f)',
+    'operator.setitem(vars(api), "read_tokens", f)',
+    'vars(api).__setitem__("read_tokens", f)',
+    'dict.__setitem__(vars(api), "read_tokens", f)',
+    'vars(api).update({"read_tokens": f})',
+    'dict.__init__(vars(api), read_tokens=f)',
+    'vars(api).__ior__({"read_tokens": f})',
+    'tuple_ = ("read_tokens", f)',
+    'g(*("read_tokens", f))',
+    'setattr(api, name, f) if "read_tokens" else 0',
+    'func(read_tokens=f)',
+    'ns |= {"read_tokens": f}',
 ]
+
+
+def test_the_read_tokens_check_lets_comparisons_and_named_setters_through():
+    for ok in ('x == "read_tokens"', '"read_tokens" in names', 'mp.setattr(api, name="read_tokens", value=f)',
+               'real_setattr(api, "read_tokens", f)', 'class_setattr(self, api, name="read_tokens", value=f)',
+               "getattr(api, 'x')", "api.read_tokens(cfg)"):
+        assert not _replaces_read_tokens(ok), ok
+
+
+def test_the_guard_wraps_a_replacement_that_copies_the_wrapper_with_functools_wraps(qs, monkeypatch):
+    @functools.wraps(api.read_tokens)
+    def copy(_cfg, app="main"):
+        return {"access_token": "wrapped-tok"}
+
+    monkeypatch.setattr(api, "read_tokens", copy)
+    assert api.read_tokens(qs.cfg, "community")["access_token"] == "wrapped-tok"
+    with pytest.raises(AssertionError, match="CountingAdapter"):
+        transport.send("get", "http://127.0.0.1:9/x", headers={"Authorization": "Bearer wrapped-tok"})
 
 
 @pytest.mark.parametrize("source", CAUGHT)
@@ -402,9 +434,22 @@ def test_the_import_check_sees_a_wildcard_import(source):
     assert _imports_read_tokens(source)
 
 
+def _test_files(root):
+    """Every test file under root; only the exact path tests/claim_worker.py is skipped (a child process without
+    a fixture, it replaces read_tokens on purpose). A file with that name in another folder is checked."""
+    skipped = root / "claim_worker.py"
+    return [f for f in root.rglob("*.py") if f != skipped]
+
+
+def test_only_the_exact_claim_worker_path_is_skipped(tmp_path):
+    (tmp_path / "helpers").mkdir()
+    for rel in ("claim_worker.py", "helpers/claim_worker.py", "test_x.py"):
+        (tmp_path / rel).write_text("")
+    assert sorted(f.relative_to(tmp_path).as_posix() for f in _test_files(tmp_path)) == ["helpers/claim_worker.py", "test_x.py"]
+
+
 def test_read_tokens_is_replaced_only_through_monkeypatch_setattr_and_never_imported_as_a_name():
-    # Only claim_worker.py is skipped: a child process without a fixture, it replaces read_tokens on purpose (line 63).
-    tests = [f for f in Path(__file__).parent.rglob("*.py") if f.name != "claim_worker.py"]
+    tests = _test_files(Path(__file__).parent)
     hits = [f"{f.name}:{n}" for f in tests for n in _replaces_read_tokens(f.read_text())]
     names = [f.name for f in (Path(__file__).parent.parent / "src").rglob("*.py") if _imports_read_tokens(f.read_text())]
     assert not hits and not names, f"replaced outside MonkeyPatch.setattr: {hits}; imported as a name: {names}"

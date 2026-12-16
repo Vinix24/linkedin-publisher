@@ -380,8 +380,9 @@ def test_a_test_run_is_refused_before_any_token_work_or_receipt(tmp_path, capsys
     """Nothing lifted. The token file is not read, refreshed or written, and no receipt is written."""
     setup = community(tmp_path, monkeypatch)
     before = setup.cfg.community_tokens_file.read_bytes()
-    for name in ("community_problem", "load_credentials", "read_tokens", "ensure_access_token", "write_tokens"):
+    for name in ("community_problem", "load_credentials", "ensure_access_token", "write_tokens"):
         monkeypatch.setattr(api, name, lambda *_a, **_k: pytest.fail("token work in a test run"))
+    monkeypatch.setattr(api, "read_tokens", lambda *_a, **_k: pytest.fail("token work in a test run"))
     code, out = run(setup, capsys, "--on", COMMENT_LINK, "--text", TEXT, "--text-digest", DIGEST, *extra)
     assert (code, out["status"]) == (2, "refused") and "from a test run" in out["error"]
     assert setup.cfg.community_tokens_file.read_bytes() == before and not setup.cfg.receipts_dir.exists()

@@ -160,8 +160,9 @@ def test_comment_with_a_busy_lock_is_busy_exit_6_and_sends_nothing(lp, capsys, m
     def forbidden(*_a, **_k):
         raise AssertionError("LinkedIn or the token must not be touched")
 
-    for name in ("ensure_access_token", "read_tokens", "place_comment", "place_reply", "read_comments"):
+    for name in ("ensure_access_token", "place_comment", "place_reply", "read_comments"):
         monkeypatch.setattr(api, name, forbidden)
+    monkeypatch.setattr(api, "read_tokens", forbidden)
     code, out = run(lp, capsys, "--on", POST_LINK, "--text", TEXT, "--text-digest", DIGEST)
     assert code == 6 and linkcomment.EXIT_CODES["busy"] == 6
     assert out["status"] == "busy" and out["error"] == "lock bezet na 1 s, niets verstuurd"

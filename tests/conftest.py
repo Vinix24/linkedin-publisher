@@ -116,13 +116,15 @@ def community_token_only_through_the_counter(monkeypatch):
     def know(tokens):
         seen.add(f"Bearer {tokens['access_token']}") if isinstance(tokens, dict) and tokens.get("access_token") else None
 
+    wrappers: list = []   # the wrappers recording() made, known by identity: a copied attribute proves nothing
+
     def recording(read):
         def read_tokens(cfg, *args, **kwargs):
             tokens = read(cfg, *args, **kwargs)
             if "community" in (*args, kwargs.get("app")):
                 know(tokens)
             return tokens
-        read_tokens.counted = True
+        wrappers.append(read_tokens)
         return read_tokens
 
     def token_payload(resp, app):
@@ -143,8 +145,8 @@ def community_token_only_through_the_counter(monkeypatch):
 
     def setattr_(self, target, name, value=notset, raising=True):   # any MonkeyPatch, any call form
         result = class_setattr(self, target, name, value, raising)   # pytest resolves the target its own way
-        if not getattr(api.read_tokens, "counted", False) and callable(api.read_tokens):
-            class_setattr(self, api, "read_tokens", recording(api.read_tokens))   # undo() keeps the order
+        if not any(api.read_tokens is w for w in wrappers) and callable(api.read_tokens):
+            class_setattr(self, api, name="read_tokens", value=recording(api.read_tokens))   # undo() keeps the order
         return result
 
     def check(adapter, request):
@@ -334,9 +336,9 @@ def linkedin_must_stay_silent(monkeypatch):
     def forbidden(*_a, **_kw):
         raise AssertionError("the LinkedIn API must not be called")
 
-    for name in ("publish", "load_credentials", "read_tokens", "ensure_access_token",
-                 "verify_online", "authorize"):
+    for name in ("publish", "load_credentials", "ensure_access_token", "verify_online", "authorize"):
         monkeypatch.setattr(api, name, forbidden)
+    monkeypatch.setattr(api, "read_tokens", forbidden)
     real = requests.Session.request
 
     def only_local(self, method, url, *args, **kwargs):
