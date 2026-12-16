@@ -335,11 +335,10 @@ def _replaces_read_tokens(source):
     """Line numbers where source replaces read_tokens other than through MonkeyPatch.setattr."""
     hits = []
     for n in ast.walk(ast.parse(source)):
-        if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
-                if (isinstance(t, ast.Attribute) and t.attr == "read_tokens") or (
-                        isinstance(t, ast.Subscript) and _is_rt(t.slice)):
-                    hits.append(n.lineno)
+        if isinstance(n, ast.Attribute) and n.attr == "read_tokens" and isinstance(n.ctx, ast.Store):
+            hits.append(n.lineno)
+        elif isinstance(n, ast.Subscript) and _is_rt(n.slice) and isinstance(n.ctx, ast.Store):
+            hits.append(n.lineno)
         elif isinstance(n, ast.Call):
             f = n.func
             args = [*n.args, *(k.value for k in n.keywords)]
@@ -364,6 +363,12 @@ CAUGHT = [
     "api.read_tokens = f",
     "vars(api).update(read_tokens=f)",
     "api.read_tokens += 1",
+    "api.read_tokens, other = replacement, None",
+    "[api.read_tokens] = [replacement]",
+    '(vars(api)["read_tokens"], other) = (replacement, None)',
+    '[api.__dict__["read_tokens"]] = [replacement]',
+    "(other, (api.read_tokens,)) = (None, (replacement,))",
+    "for api.read_tokens in [f]: pass",
 ]
 
 
