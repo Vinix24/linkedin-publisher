@@ -1,6 +1,5 @@
 import datetime as dt
 import http.server
-import importlib
 import inspect
 import json
 import sys
@@ -109,7 +108,8 @@ def no_request_leaves_this_machine(monkeypatch):
 def community_token_only_through_the_counter(monkeypatch):
     """A sending with a community token that skips transport.CountingAdapter fails the test (checked in HTTPAdapter.send
     and Session.send). A community token is known from where the package gets it: read_tokens (also a test's own
-    replacement of it), _token_payload and write_tokens for the community app, and community_session."""
+    replacement of it), _token_payload and write_tokens for the community app, and community_session.
+    A test replaces api.read_tokens only with MonkeyPatch.setattr; other forms fail the source rule in test_quota.py."""
     seen: set[str] = set()
     real_session, real_payload, real_write = transport.community_session, api._token_payload, api.write_tokens
 
@@ -122,6 +122,7 @@ def community_token_only_through_the_counter(monkeypatch):
             if "community" in (*args, kwargs.get("app")):
                 know(tokens)
             return tokens
+        read_tokens.counted = True
         return read_tokens
 
     def token_payload(resp, app):
@@ -141,12 +142,10 @@ def community_token_only_through_the_counter(monkeypatch):
     notset = inspect.signature(class_setattr).parameters["value"].default
 
     def setattr_(self, target, name, value=notset, raising=True):   # any MonkeyPatch, any call form
-        if isinstance(target, str):                  # "pkg.api.read_tokens", replacement
-            module, _, attr = target.rpartition(".")
-            target, name, value = importlib.import_module(module), attr, name if value is notset else value
-        if target is api and name == "read_tokens" and callable(value):
-            value = recording(value)
-        return class_setattr(self, target, name, value, raising)
+        result = class_setattr(self, target, name, value, raising)   # pytest resolves the target its own way
+        if not getattr(api.read_tokens, "counted", False) and callable(api.read_tokens):
+            class_setattr(self, api, "read_tokens", recording(api.read_tokens))   # undo() keeps the order
+        return result
 
     def check(adapter, request):
         if request.headers.get("Authorization") in seen and not isinstance(adapter, transport.CountingAdapter):

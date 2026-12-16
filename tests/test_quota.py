@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import multiprocessing
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -311,3 +312,23 @@ def test_the_guard_knows_read_tokens_replaced_with_the_value_keyword(qs, monkeyp
 def test_the_guard_knows_read_tokens_replaced_by_a_separate_monkeypatch(qs):
     with pytest.MonkeyPatch.context() as mp:
         _a_replaced_read_tokens_is_known(qs.cfg, lambda f: mp.setattr(api, "read_tokens", f))
+
+
+def test_pathlib_and_requests_targets_still_work_with_the_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr("pathlib.Path.home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr("requests.sessions.Session.request", lambda *a, **k: "stubbed")
+    assert Path.home() == tmp_path and requests.Session().request("get", "x") == "stubbed"
+
+
+def test_the_guard_knows_read_tokens_replaced_by_a_dotted_string_target(qs, monkeypatch):
+    _a_replaced_read_tokens_is_known(qs.cfg, lambda f: monkeypatch.setattr("linkedin_publisher.linkcomment.api.read_tokens", f))
+
+
+def test_read_tokens_is_replaced_only_through_monkeypatch_setattr_and_never_imported_as_a_name():
+    q, v = r"[\"']read_tokens[\"']", r"(?:vars\([^)]*\)|__dict__)"   # claim_worker.py is a child process, no fixture there
+    bad = [rf"\.read_tokens\s*=[^=]", rf"{v}\[\s*{q}\s*\]\s*=[^=]", rf"(?<![.\w])setattr\([^)]*{q}", rf"{v}\.update"]
+    tests = [f for f in Path(__file__).parent.rglob("*.py") if f.name not in (Path(__file__).name, "claim_worker.py")]
+    hits = [f"{f.name}:{n}" for f in tests for n, ln in enumerate(f.read_text().splitlines(), 1) if any(re.search(p, ln) for p in bad)]
+    names = [f.name for f in (Path(__file__).parent.parent / "src").rglob("*.py")
+             if re.search(r"from\s+[\w.]+\s+import\s+(?:\([^)]*|[^\n]*)\bread_tokens\b", f.read_text())]
+    assert not hits and not names, f"replaced outside MonkeyPatch.setattr: {hits}; imported as a name: {names}"
