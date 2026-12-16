@@ -325,9 +325,10 @@ def test_the_guard_knows_read_tokens_replaced_by_a_dotted_string_target(qs, monk
 
 
 def test_read_tokens_is_replaced_only_through_monkeypatch_setattr_and_never_imported_as_a_name():
-    q, v = r"[\"']read_tokens[\"']", r"(?:vars\([^)]*\)|__dict__)"   # claim_worker.py is a child process, no fixture there
+    q, v = r"[\"']read_tokens[\"']", r"(?:vars\([^)]*\)|__dict__)"
     bad = [rf"\.read_tokens\s*=[^=]", rf"{v}\[\s*{q}\s*\]\s*=[^=]", rf"(?<![.\w])setattr\([^)]*{q}", rf"{v}\.update"]
-    tests = [f for f in Path(__file__).parent.rglob("*.py") if f.name not in (Path(__file__).name, "claim_worker.py")]
+    # Only claim_worker.py is skipped: a child process without a fixture, it replaces read_tokens on purpose (line 63).
+    tests = [f for f in Path(__file__).parent.rglob("*.py") if f.name != "claim_worker.py"]
     hits = [f"{f.name}:{n}" for f in tests for n, ln in enumerate(f.read_text().splitlines(), 1) if any(re.search(p, ln) for p in bad)]
     names = [f.name for f in (Path(__file__).parent.parent / "src").rglob("*.py")
              if re.search(r"from\s+[\w.]+\s+import\s+(?:\([^)]*|[^\n]*)\bread_tokens\b", f.read_text())]
