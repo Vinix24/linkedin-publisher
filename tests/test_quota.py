@@ -4,7 +4,6 @@ import datetime as dt
 import json
 import multiprocessing
 import os
-import re
 from pathlib import Path
 
 import pytest
@@ -324,12 +323,66 @@ def test_the_guard_knows_read_tokens_replaced_by_a_dotted_string_target(qs, monk
     _a_replaced_read_tokens_is_known(qs.cfg, lambda f: monkeypatch.setattr("linkedin_publisher.linkcomment.api.read_tokens", f))
 
 
+def _is_rt(node):
+    return isinstance(node, ast.Constant) and node.value == "read_tokens"
+
+
+def _is_dict_of(node):
+    return (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "vars") or (isinstance(node, ast.Attribute) and node.attr == "__dict__")
+
+
+def _replaces_read_tokens(source):
+    """Line numbers where source replaces read_tokens other than through MonkeyPatch.setattr."""
+    hits = []
+    for n in ast.walk(ast.parse(source)):
+        if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                if (isinstance(t, ast.Attribute) and t.attr == "read_tokens") or (
+                        isinstance(t, ast.Subscript) and _is_rt(t.slice)):
+                    hits.append(n.lineno)
+        elif isinstance(n, ast.Call):
+            f = n.func
+            args = [*n.args, *(k.value for k in n.keywords)]
+            if ((isinstance(f, ast.Name) and f.id == "setattr") or (isinstance(f, ast.Attribute) and f.attr == "setitem")) \
+                    and any(_is_rt(a) for a in args):
+                hits.append(n.lineno)
+            elif isinstance(f, ast.Attribute) and f.attr == "update" and _is_dict_of(f.value):
+                hits.append(n.lineno)
+    return hits
+
+
+def _imports_read_tokens(source):
+    return any(isinstance(n, ast.ImportFrom) and any(a.name == "read_tokens" for a in n.names) for n in ast.walk(ast.parse(source)))
+
+
+CAUGHT = [
+    'monkeypatch.setitem(vars(api), "read_tokens", replacement)',
+    'monkeypatch.setitem(api.__dict__, "read_tokens", replacement)',
+    'setattr(\n    api,\n    "read_tokens",\n    replacement,\n)',
+    'vars(api)[\n    "read_tokens"\n] = replacement',
+    "api.read_tokens: object = replacement",
+    "api.read_tokens = f",
+    "vars(api).update(read_tokens=f)",
+    "api.read_tokens += 1",
+]
+
+
+@pytest.mark.parametrize("source", CAUGHT)
+def test_the_read_tokens_check_catches_every_form_of_replacing_it(source):
+    assert _replaces_read_tokens(source)
+
+
+def test_the_read_tokens_check_lets_monkeypatch_setattr_through():
+    assert not _replaces_read_tokens('monkeypatch.setattr(api, "read_tokens", f)')
+
+
+def test_the_import_check_sees_read_tokens_imported_as_a_name():
+    assert _imports_read_tokens("from linkedin_publisher.api import (\n    read_tokens,\n)")
+
+
 def test_read_tokens_is_replaced_only_through_monkeypatch_setattr_and_never_imported_as_a_name():
-    q, v = r"[\"']read_tokens[\"']", r"(?:vars\([^)]*\)|__dict__)"
-    bad = [rf"\.read_tokens\s*=[^=]", rf"{v}\[\s*{q}\s*\]\s*=[^=]", rf"(?<![.\w])setattr\([^)]*{q}", rf"{v}\.update"]
     # Only claim_worker.py is skipped: a child process without a fixture, it replaces read_tokens on purpose (line 63).
     tests = [f for f in Path(__file__).parent.rglob("*.py") if f.name != "claim_worker.py"]
-    hits = [f"{f.name}:{n}" for f in tests for n, ln in enumerate(f.read_text().splitlines(), 1) if any(re.search(p, ln) for p in bad)]
-    names = [f.name for f in (Path(__file__).parent.parent / "src").rglob("*.py")
-             if re.search(r"from\s+[\w.]+\s+import\s+(?:\([^)]*|[^\n]*)\bread_tokens\b", f.read_text())]
+    hits = [f"{f.name}:{n}" for f in tests for n in _replaces_read_tokens(f.read_text())]
+    names = [f.name for f in (Path(__file__).parent.parent / "src").rglob("*.py") if _imports_read_tokens(f.read_text())]
     assert not hits and not names, f"replaced outside MonkeyPatch.setattr: {hits}; imported as a name: {names}"
