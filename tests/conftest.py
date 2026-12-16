@@ -1,5 +1,7 @@
 import datetime as dt
 import http.server
+import importlib
+import inspect
 import json
 import sys
 import threading
@@ -135,11 +137,16 @@ def community_token_only_through_the_counter(monkeypatch):
         seen.add(authorization)
         return real_session(cfg, kind, authorization)
 
-    real_setattr = monkeypatch.setattr
+    real_setattr, class_setattr = monkeypatch.setattr, pytest.MonkeyPatch.setattr
+    notset = inspect.signature(class_setattr).parameters["value"].default
 
-    def setattr_(target, name, *value, **kw):      # a test that replaces api.read_tokens is recorded as well
-        wrap = target is api and name == "read_tokens" and value and callable(value[0])
-        return real_setattr(target, name, *((recording(value[0]),) if wrap else value), **kw)
+    def setattr_(self, target, name, value=notset, raising=True):   # any MonkeyPatch, any call form
+        if isinstance(target, str):                  # "pkg.api.read_tokens", replacement
+            module, _, attr = target.rpartition(".")
+            target, name, value = importlib.import_module(module), attr, name if value is notset else value
+        if target is api and name == "read_tokens" and callable(value):
+            value = recording(value)
+        return class_setattr(self, target, name, value, raising)
 
     def check(adapter, request):
         if request.headers.get("Authorization") in seen and not isinstance(adapter, transport.CountingAdapter):
@@ -159,7 +166,7 @@ def community_token_only_through_the_counter(monkeypatch):
     real_setattr(api, "read_tokens", recording(api.read_tokens))
     real_setattr(api, "_token_payload", token_payload)
     real_setattr(api, "write_tokens", write_tokens)
-    monkeypatch.setattr = setattr_
+    real_setattr(pytest.MonkeyPatch, "setattr", setattr_)
     real_setattr(transport, "community_session", community_session)
     real_setattr(requests.Session, "send", session_send)
     real_setattr(HTTPAdapter, "send", adapter_send)

@@ -291,3 +291,23 @@ def test_the_guard_knows_a_token_from_a_replaced_read_tokens(qs, monkeypatch):
     assert api.read_tokens(qs.cfg, "community")["access_token"] == "swapped-tok"
     with pytest.raises(AssertionError, match="CountingAdapter"):
         transport.send("get", "http://127.0.0.1:9/x", headers={"Authorization": "Bearer swapped-tok"})
+
+
+def _a_replaced_read_tokens_is_known(cfg, replace):
+    replace(lambda _cfg, app="main": {"access_token": "swapped-tok"})
+    assert api.read_tokens(cfg, "community")["access_token"] == "swapped-tok"
+    with pytest.raises(AssertionError, match="CountingAdapter"):
+        transport.send("get", "http://127.0.0.1:9/x", headers={"Authorization": "Bearer swapped-tok"})
+
+
+def test_the_guard_knows_read_tokens_replaced_by_a_string_target(qs, monkeypatch):
+    _a_replaced_read_tokens_is_known(qs.cfg, lambda f: monkeypatch.setattr("linkedin_publisher.api.read_tokens", f))
+
+
+def test_the_guard_knows_read_tokens_replaced_with_the_value_keyword(qs, monkeypatch):
+    _a_replaced_read_tokens_is_known(qs.cfg, lambda f: monkeypatch.setattr(api, "read_tokens", value=f))
+
+
+def test_the_guard_knows_read_tokens_replaced_by_a_separate_monkeypatch(qs):
+    with pytest.MonkeyPatch.context() as mp:
+        _a_replaced_read_tokens_is_known(qs.cfg, lambda f: mp.setattr(api, "read_tokens", f))
