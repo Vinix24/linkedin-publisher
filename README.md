@@ -46,12 +46,14 @@ takes a *claim* on the post, a file that only one run can create. See *One post,
 | One MP4 video per post, up to 500 MB | Polls |
 | One PDF per post (a document or carousel), up to 100 MB and 300 pages | A first comment under a post as a company page |
 | Posting as yourself (your personal profile) | Scheduling inside LinkedIn itself |
-| Posting as a company page you have a role on (needs the optional community app) | |
+| Posting as a company page you have a role on (needs the optional community app) | Tagging people: an `@` is escaped and goes out as plain text |
 | Markdown in your files (converted to plain text) | Pinning a comment (the API has no call for it) |
-| Hashtags | |
+| Hashtags | Editing or deleting a post after it went out |
 | Private notes below the post that are never sent | |
 | A first comment under your own post, right after it or after a delay (needs the optional community app) | |
 | A comment under any post, or an answer under a comment, from a link you copy (see *Comment from a link*, needs the optional community app) | |
+| Downloading your own LinkedIn data, such as your messages (see *Download your own LinkedIn data*, needs its own app) | |
+| The queue as JSON for another program, and moving a slot from there (`queue --json`, `reschedule`) | |
 
 ## Read this before you start: scheduling needs something that runs
 
@@ -93,9 +95,18 @@ mkdir ~/linkedin && cd ~/linkedin
 linkedin-publisher init
 ```
 
-`init` creates `publisher.toml`, an empty `.env`, a `.gitignore`, a `queue/` folder with an
-example post and an empty `published/` folder. It never overwrites a file that exists: each file is created
+`init` creates `publisher.toml`, a `.env` with empty keys, a `.gitignore`, a `queue/` folder with an
+example post and an empty `published/` folder. It works in the current folder, or in the folder you name:
+`linkedin-publisher init ~/linkedin`. It never overwrites a file that exists: each file is created
 in one step that fails when the file is there, so two `init` runs at once leave it byte for byte as it is.
+
+The `.gitignore` keeps every secret and every local file of the tool out of git: `.env`, the token files
+of the three apps (`.linkedin-tokens.json`, `.linkedin-community-tokens.json`,
+`.linkedin-portability-tokens.json`), `.receipts/`, the lock, the logs, the call counter
+(`.community-quota.*`) and `dma-data/`, the default folder for downloaded data. It knows the default
+names only. A path you set yourself in `publisher.toml` needs its own line. Because `init` never
+overwrites, a `.gitignore` from an older version stays as it was: compare it with this list and add what
+is missing.
 
 ## Set up LinkedIn
 
@@ -129,6 +140,13 @@ Most self-serve apps do not get a refresh token. The access token lasts about 60
 that, run `linkedin-publisher auth` again. `due` and `status` warn you from seven days before
 it expires, so it does not surprise you on the morning you want to post.
 
+An app that does get a refresh token renews by itself: every run that sends renews the access token
+when it expires within a day. `linkedin-publisher refresh` does the same on its own. Without a refresh
+token it tells you to run `auth` again.
+
+`linkedin-publisher status --fail-days N` exits with code 2 when the main token is missing or expires
+within N days. It is meant for a check in CI: the token check of the GitHub Actions mode uses it.
+
 ## Community Management API (optional)
 
 The first comment (see *First comment*) goes out with a second token, from a second app that
@@ -143,11 +161,16 @@ commercial use cases (see LinkedIn's
 page). LinkedIn also says: "Only request Community Management API Development Tier access with
 new developer applications that don't have access to other API products."
 ([FAQ](https://learn.microsoft.com/en-us/linkedin/marketing/community-management/community-management-overview))
-The app you post with already has *Share on LinkedIn* and *Sign In with LinkedIn using OpenID
-Connect*. That is why the Community Management API needs a second app, separate from it.
+LinkedIn does not name *Share on LinkedIn* there, but it is an API product too, and so is *Sign In
+with LinkedIn using OpenID Connect*. The app you post with has both. That is why this tool puts the
+Community Management API on a second app, separate from it.
 
 LinkedIn's [restricted uses](https://learn.microsoft.com/en-us/linkedin/marketing/restricted-use-cases)
-apply: member data from this API may not be used for sales, lead generation or CRM.
+apply: member data from this API may not be used for advertising, sales or recruiting, and LinkedIn
+names CRM and lead generation explicitly. Sending mass messages is on that list too, and none of
+these products can send a direct message or a connection request. LinkedIn also limits how long you
+may store member data that you retrieve through its APIs
+([data storage requirements](https://learn.microsoft.com/en-us/linkedin/marketing/data-storage-requirements)).
 
 ### Get access
 
@@ -161,9 +184,14 @@ apply: member data from this API may not be used for sales, lead generation or C
 
 The Development Tier allows 500 calls per app and 100 per member per 24 hours, with no webhooks
 ([Increasing Access](https://learn.microsoft.com/en-us/linkedin/marketing/increasing-access)).
-That is plenty for one person's posts and comments. The Standard Tier needs an App Review with a
-screencast of the app in use (*Request upgrade* on the Products tab). Only ask for it once
-something runs.
+That is enough for one person's posts and comments, with one exception: a page post with a video or a
+PDF. While LinkedIn processes the upload, the tool asks for its status every 5 seconds with the
+community token, and every one of those calls counts. A long video can use up the 100 calls of the day
+(see *The day counter for the community token*). LinkedIn wants the integration and its
+testing finished within twelve months of getting access. The Standard Tier needs an App Review:
+a request form under *My Apps > Products*, with a screencast of the app in use
+([Community Management App Review](https://learn.microsoft.com/en-us/linkedin/marketing/community-management-app-review)).
+Only ask for it once something runs.
 
 ### Connect it
 
@@ -176,6 +204,9 @@ something runs.
 2. Add `[community]` to `publisher.toml`. Optional: `tokens_file` and `scopes`. Without `scopes`
    the tool asks for `r_basicprofile w_member_social w_member_social_feed r_member_postAnalytics
    r_member_profileAnalytics` (`COMMUNITY_SCOPES` in `src/linkedin_publisher/config.py`).
+   The two analytics scopes are there so the same app can read your own post statistics later, with
+   another job. This tool does not fetch them. To leave them out, set `scopes` without them, for example
+   `scopes = "r_basicprofile w_member_social w_member_social_feed"`, and sign in again (step 3).
 3. Run `linkedin-publisher auth --app community` in a browser signed in as the same member as
    the main app. Do this after access is granted: access to a product does not add scopes to a
    token you already have, so you sign in once more. The author comes from `/v2/me`, and a
@@ -219,8 +250,9 @@ tested on the Development Tier yet, so LinkedIn may refuse it there.
   `status` lists the pages.
 - A scheduled run leaves out a due page post that the community token cannot send and says so once
   through `[notify]`. A post as you that is due in the same window still goes out.
-- The mission-control publish route does not post as a page: from its next version on it refuses a
-  post with `author`. Another program shares the claims only for posts as you (see *One post, one claim*).
+- Another program that shares the claims sees only posts as you (see *One post, one claim*).
+- In GitHub Actions a page post does not go out: the workflow has no community token (see *Run it in
+  GitHub Actions*).
 
 ## First comment
 
@@ -232,7 +264,8 @@ text in a file with the post's name and the ending `.comment.md`, next to it: `e
   comment voids the approval. A post without a comment keeps the key it had.
 - The comment never changes the status of the post. Its outcome goes into the receipts
   (`comment-attempt`, `comment-placed`, `comment-failed`, `comment-uncertain`), into the published
-  file as `comment_status`, and through `[notify]` when it did not work.
+  file as `comment_status` (with `comment_urn` or `comment_error`), and through `[notify]` when it did
+  not work.
 - An unclear comment is never sent again by itself. Look at the post, then place it by hand with
   `linkedin-publisher publish --comment-retry --file <published post>`. It refuses when a receipt
   shows the comment was placed.
@@ -263,6 +296,10 @@ comment_delay: 30m
   queue, so a due comment does not wait for a post. There is no long-running process: with a
   launchd `StartInterval` of 900 the comment goes out at the first run after its time, up to 15
   minutes late.
+- So a delay needs a job that runs `publish --post`: `schedule install --auto`, or a cron job of your
+  own. `schedule install` without `--auto` runs `publish --notify`, which never places a comment. The
+  comment then waits until you run `publish --post` yourself, without `--file`. In GitHub Actions it is
+  not placed at all (see *Run it in GitHub Actions*).
 - Two runs cannot place the same comment: the comment takes an atomic claim of its own
   (`comment-<content key>`) before the first call to LinkedIn. It stays after a placed or unclear
   comment and is removed after a failure where nothing was sent. An unclear comment is never sent
@@ -349,7 +386,7 @@ linkedin-publisher comment \
 
 | Code | Meaning |
 |---|---|
-| 0 | placed, or with `--verify` found |
+| 0 | placed, a `dry-run`, or with `--verify` found |
 | 1 | error: something nobody foresaw, or a configuration that cannot be read. The JSON line says what |
 | 2 | refused, nothing was sent: the link, the digest, the community token, or LinkedIn answered 4xx |
 | 3 | unclear: the comment may be there. Look with `--verify` |
@@ -428,15 +465,18 @@ linkedin-publisher dma changelog --out ~/linkedin-data [--since EPOCH_MS]
 - **Other stop reasons.** `http_<code>` (a 404 without "No data found" is `http_404`, an error),
   `network_error`, `unreadable_answer` (HTTP 200 without `elements`, or without `snapshotData` in an
   element, or with an element of the wrong type: not the same as a valid empty page), `bad_next_link`,
-  `paging_stuck`, `page_limit` and `not_started`. A 429 stops the whole run at once and is not retried.
+  `paging_stuck`, `page_limit` and `not_started`. Any stop other than `end_of_pages` or `no_data_yet`
+  ends the whole run: the domains after it are `not_started`. A 429 is one of those, and it is not retried.
 - **Sign-in errors.** `auth` and `refresh` show a fixed message with the HTTP status and the command to
   run again, never what LinkedIn sent back. Each token file names its app, and a token of another app is
   refused. A portability token that does not name its app (one saved before 0.11.1) is not used: run
   `auth --app portability` again. Two apps cannot share a token file: the configuration is refused.
 - **The change log goes back 28 days only.** Fetch it more often than that, with overlap, and
   de-duplicate on the event `id` when you merge runs. Within one run the tool already drops repeats.
-- **Default folder.** Without `--out` the folder is `dma-data/`, and `.gitignore` covers it. Keep
-  your real output outside any repository.
+- **Default folder.** Without `--out` the folder is `dma-data/` in the folder you run the command from.
+  The `.gitignore` that `init` writes covers it, and so does the one of this repository. A
+  `.gitignore` made by 0.14.0 or earlier does not: add `dma-data/` to it yourself. Keep your real output
+  outside any repository.
 
 ### Recipe: incoming messages
 
@@ -491,9 +531,13 @@ Anything below a line with only three dashes is private. It is never posted.
 | `measure` | no | Name of a measure in `publisher.toml` whose number goes into the post, see *A number that is measured*. |
 | `measure_line` | with `measure` | The sentence the number sits in, with `{n}` where the digits go. |
 | `checks` | no | Addresses that must answer before the post is sent, one per line, see *Checks before sending*. |
+| `author` | no | The name of a page in `publisher.toml`: the post goes out as that page, see *Post as a company page*. Without it the post goes out as you. |
+| `comment_delay` | no | How long after the post its first comment goes out: `0`, `30m`, `1h`, see *Delay the first comment*. |
 
-**Images:** put the image next to the post with the same name. `2026-10-01-my-post.md` goes
-with `2026-10-01-my-post.png` (or `.jpg`, `.jpeg`, `.gif`).
+**Images:** put the image next to the post with the same name, and set `format: image` and
+`alt_text`. `2026-10-01-my-post.md` goes with `2026-10-01-my-post.png` (or `.jpg`, `.jpeg`,
+`.gif`). Without `format: image` the image is not sent: the post goes out as text, and nothing
+warns you. `due` and the dry run show the format of each post.
 
 **Videos:** the same pairing with an `.mp4`: `2026-10-01-my-post.mp4`, and `format: video`.
 LinkedIn accepts 75 KB to 500 MB and 3 seconds to 30 minutes. The size is checked before
@@ -509,8 +553,9 @@ count only LinkedIn can judge. The tool uploads the PDF, waits until LinkedIn ha
 (up to 10 minutes) and only then creates the post. If processing fails, nothing is posted and
 the reason is in the log.
 
-Values follow YAML rules. A `# comment` after a value is ignored. Quote a value that has to
-contain ` #`.
+The frontmatter is a small part of YAML: flat `key: value` lines, quoted values and block scalars
+(`|` keeps the line breaks, `>` joins the lines). Lists and nested values are not read. A
+`# comment` after a value is ignored. Quote a value that has to contain ` #`.
 
 ## Daily use
 
@@ -524,13 +569,20 @@ linkedin-publisher publish --post --file queue/2026-10-01-my-post.md --retry
                                         # only after an unclear outcome, once you checked LinkedIn
 linkedin-publisher approve --file queue/2026-10-01-my-post.md --by "Your Name"
                                         # sign off on this exact version, see Approval
-linkedin-publisher measure              # update the measured number of tomorrow's posts, never posts
+linkedin-publisher measure              # update the measured number of today's and tomorrow's posts, never posts
 linkedin-publisher precheck             # what would stop the posts of today and tomorrow, never posts
 linkedin-publisher publish --post --require-approval
                                         # for a job nobody watches: refuses unless approval is required
 ```
 
 One post per run. If two are due, it takes the first and tells you about the other.
+`linkedin-publisher` without a command runs `due`.
+
+`publish` exits with 0 when the run did its work and 1 when it could not: an error, a refused or
+unclear post, or a claim or lock it did not get. A scheduled run (`--post` without `--file`, or
+`--notify`) exits with 3 when it found something new to report: a missed slot, a claim without an
+outcome, a post that waits for approval, a failed check, or a page post the community token cannot
+send. Each of those is reported once, so a job turns red once and not on every run.
 
 A post that missed its slot by more than 90 minutes is not posted late. A scheduled run tells
 you once (a notification on your computer, a red run in GitHub Actions), and you decide:
@@ -655,7 +707,27 @@ approved_key_field = "signed_off_key"
 
 ## The day counter for the community token
 
-LinkedIn allows 100 calls per member per app per day (reset 00:00 UTC) and sends no rate-limit headers, so the package counts at the lowest point a request passes (`transport.py`): uploads and redirects count too. Every community-token sending is counted before it is made, a failed attempt too; main-token calls are another app and are not counted. Per UTC date, in total and per kind, in `.community-quota.json` next to the lock file; 14 days are kept. It never holds back a post; if it cannot be written, a warning goes to stderr. `[quota]` in `publisher.toml` sets `daily_limit` (default 100) and `posting_reserve` (default 50, kept for placing). `linkedin-publisher quota --json` sends nothing and prints today (UTC): `datum`, `totaal`, `per_soort`, the two limits and `beschikbaar_voor_overig` (limit minus reserve minus what the other kinds used, never below 0). An unreadable or inconsistent counter file is an error, exit 1, with 0 left. New in 0.14.0.
+LinkedIn allows 100 calls per member per app per day (reset 00:00 UTC) and sends no rate-limit headers.
+So the package counts the calls itself, at the lowest point a request passes (`transport.py`). New in 0.14.0.
+
+- **What counts.** Every request that carries the community token, counted before it is made, a failed
+  one too. That includes a redirect, the upload of an image or PDF for a page post, and every status check
+  while LinkedIn processes a video or PDF of a page post. Calls with the main token belong to another app
+  and are not counted.
+- **Where.** Per UTC date, in total and per kind, in `.community-quota.json` next to the lock file. 14
+  days are kept. The kinds are `comment`, `firstcomment`, `page_post`, `verify` (the login check of
+  `auth --app community`), `read_comments` (`comment --verify`) and `stats`, which is there for a
+  statistics job and which this tool never counts.
+- **It only counts.** It never holds back a call, a post or a comment, also not when the limit is
+  reached. If the counter cannot be written, a warning goes to stderr and the call goes on.
+- **`[quota]`** in `publisher.toml` sets `daily_limit` (default 100) and `posting_reserve` (default 50).
+  The tool does not keep the reserve free. The two numbers are for a program that reads `quota` before it
+  spends calls on anything but placing: they decide `beschikbaar_voor_overig`.
+- **`linkedin-publisher quota`** sends nothing and prints today (UTC) as JSON, with or without `--json`:
+  `datum`, `totaal`, `per_soort`, `daily_limit`, `posting_reserve` and `beschikbaar_voor_overig`. That
+  last one is the limit minus the reserve minus what `verify`, `read_comments` and `stats` used today,
+  never below 0. An unreadable or inconsistent counter file gives `{"status": "error", ...}` with
+  `beschikbaar_voor_overig` 0, and exit 1.
 
 ## One writer at a time
 
@@ -807,6 +879,9 @@ one notification per post and reason (`measure-failed`). The pattern has to find
 in the output: a pattern that fits two lines would otherwise quietly pick the wrong one. A number
 of more than 12 digits is treated as a failure too.
 
+`measure` exits with 0, with 3 when it reported a measurement that failed, and with 6 when another
+run held the write lock for the whole wait.
+
 ## Checks before sending
 
 A post can name addresses that must answer before it goes out. Use it for things that were true
@@ -881,10 +956,10 @@ linkedin-publisher reschedule queue/2026-12-20-example.md --slot 2026-12-22 --ti
   --expect-slot 2026-12-20 --expect-time 10:00
 ```
 
-The file is a path, or a name relative to the current folder or the folder of the configuration. It writes the
-lines `slot` and `slot_time` and no other byte: not other fields, not other comments, not the line endings, not
-the body. A comment behind the old `slot` or `slot_time` goes with the value. A moved post keeps its approval
-key and its post key.
+The file is a path, or a name relative to the current folder or the folder of the configuration. It must be a
+post in the queue folder: any other file is refused. It writes the lines `slot` and `slot_time` and no other
+byte: not other fields, not other comments, not the line endings, not the body. A comment behind the old
+`slot` or `slot_time` goes with the value. A moved post keeps its approval key and its post key.
 
 - It takes the write lock first (see *One writer at a time*) and waits as long as `publish` does.
   `--lock-wait SECONDS` changes the wait (0 to 3600). "Now" is read after the lock is taken, so a long wait
@@ -954,7 +1029,7 @@ once per post, problem and calendar day, so a run in the evening and a run the n
 speak up while there is still time to act, and a run every hour does not repeat itself. Every run
 lists all problems, notified or not. The notes are `precheck` in the receipts.
 
-The JSON has a fixed shape:
+The JSON has a fixed shape. A page post adds `"author"`, as described under *Post as a company page*:
 
 ```json
 {
@@ -972,6 +1047,11 @@ The JSON has a fixed shape:
 `expired`, `blocked`, `comment`, `page`, `check-failed`. `page` means a page post that the community
 token cannot send: no token, an expired one, one that cannot be read, or one without
 `w_organization_social`.
+
+One key is added only when it has something to say: `scheduled_comments`, a list of
+`{"post", "due", "problem"}` for each delayed first comment whose community token will not do at its
+due time (see *Delay the first comment*). Such a comment also makes the exit code 3. Without one the
+JSON keeps the shape above.
 
 **Posts that run somewhere else.** While you move posts over from another way of posting, some
 posts do not run through this tool's schedule and have no approval in the file. Name the field and
@@ -1047,11 +1127,25 @@ with the receipt that stops it from going out twice.
 What `init --github` adds:
 
 - `.github/workflows/linkedin-publisher.yml` runs every 30 minutes between 06:00 and 22:59
-  in your timezone. Posts are published in that timezone, not in UTC.
+  in your timezone. Posts are published in that timezone, not in UTC. Both workflows install the
+  version of the tool you ran `init --github` with (`@v` and its number in the `pip install` line).
+  To upgrade, change that line.
 - `.github/workflows/linkedin-token-check.yml` runs once a day and fails during the last
   week before your token expires. Renew with:
   `linkedin-publisher auth && gh secret set LINKEDIN_TOKENS < .linkedin-tokens.json`
-- a `.gitignore` that keeps secrets out but commits the queue, published posts and receipts.
+- a `.gitignore` that keeps `.env`, the token files of all three apps, the lock, the logs, the call
+  counter and `dma-data/` out of git, but commits the queue, published posts and receipts. A
+  `.gitignore` from an older version does not know the community and portability token files: see
+  *Install* for the list, and check it before you run `git add -A`.
+
+**What does not run here.** The workflow only has the main token. Everything that needs the
+community token stays on your own computer or a server:
+
+- A first comment is not placed. The post goes out, and the published file says
+  `comment_status: failed`. A delayed comment fails the same way at its time.
+- A page post does not go out. The run reports it once and turns red. The post stays in the queue
+  until its slot is missed.
+- `comment` and the `dma` downloads do not run in the workflow.
 
 **Actions minutes.** The publish workflow runs about 1,100 times a month. Even if every run
 counted as a full minute, that stays well under the 2,000 free minutes a month for private
@@ -1112,7 +1206,8 @@ sat = "11:00"
 sun = "11:00"
 ```
 
-A complete `publisher.toml` for a job that posts without a person at the keyboard:
+A `publisher.toml` for a job that posts without a person at the keyboard, with a first comment
+an hour after each post:
 
 ```toml
 [paths]
@@ -1149,7 +1244,30 @@ timeout_seconds = 60                   # default 60
 
 [notify]
 command = ["/Users/YOU/bin/tell-me"]   # default: none, the desktop notification only
+
+[community]                            # the optional second app, see Community Management API
+comment_delay = "1h"                   # default 0
+
+[quota]
+daily_limit = 100                      # default 100
+posting_reserve = 50                   # default 50
 ```
+
+Pages (`[pages.NAME]`) and the data download (`[portability]`) have their own sections above. The
+other keys, with their defaults:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `[paths]` `env_file` | `.env` | The file with the client ids and secrets. |
+| `[paths]` `tokens_file` | `.linkedin-tokens.json` | The token of the main app. The other apps set theirs in their own section. |
+| `[paths]` `receipts` | `.receipts` | The receipts, and the claims in `claims/` below it. |
+| `[paths]` `lock_file` | `.publisher.lock` | The write lock. The call counter sits next to it. |
+| `[paths]` `log_file` | `publisher.log` | The log of every run. |
+| `[paths]` `heartbeat_file` | `.last-check` | When the schedule last ran, for `schedule show`. |
+| `[api]` `version` | `202606` | The LinkedIn API version, `YYYYMM`. `LINKEDIN_API_VERSION` in `.env` wins over it. The data download keeps its own version. |
+| `[auth]` `redirect_port` | `8765` | The port of the sign-in callback. The redirect URL in every app must then be `http://localhost:<port>/callback`. |
+
+A path you change here is not in the `.gitignore` that `init` wrote. Add it yourself.
 
 ## When something goes wrong
 
@@ -1159,7 +1277,7 @@ command = ["/Users/YOU/bin/tell-me"]   # default: none, the desktop notification
 | `401` or "rejects the token" | The token expired. Run `linkedin-publisher auth`. |
 | `403` when posting | *Share on LinkedIn* is not added to your app, or the app is not verified. |
 | `redirect_uri` error during `auth` | The redirect URL in the Auth tab must be exactly `http://localhost:8765/callback`. |
-| `426` when posting | LinkedIn retired the API version. Set `LINKEDIN_API_VERSION=YYYYMM` in `.env` to a current month. |
+| `426` when posting | LinkedIn retired the API version. Set `LINKEDIN_API_VERSION=YYYYMM` in `.env`, or `version` under `[api]`, to a current month. |
 | "no permission to read the queue folder" | A scheduled job on macOS may not look in `~/Desktop` or `~/Documents`. Give the Python behind `linkedin-publisher` Full Disk Access, or move the queue. |
 | `preflight: REFUSED` | Something in the text is still unsafe. Run `check` to see what. |
 | "a receipt shows this was already posted" | The post is live. The file stayed behind. Move it by hand. |
@@ -1179,8 +1297,10 @@ command = ["/Users/YOU/bin/tell-me"]   # default: none, the desktop notification
 The files in `.receipts/` are a plain log of every attempt, one JSON line each. Besides the outcomes
 (`attempt`, `placed`, `uncertain`, `failed`, `preflight-rejected`, `move-failed`) they hold notes that
 tell a person something once: `stranded`, `approval-missing`, `approval-mismatch`,
-`claim-unresolved`, `measure-failed`, `check-failed` and `precheck`. `measured` is a note too: it
-records a changed number. A note never counts as an outcome. `.receipts/claims/` holds the claims.
+`claim-unresolved`, `measure-failed`, `check-failed`, `page-problem` and `precheck`. `measured` is a
+note too: it records a changed number. A note never counts as an outcome. The first comment and
+`comment` write stages of their own, starting with `comment-` (see *First comment* and *Comment from a
+link*). `.receipts/claims/` holds the claims.
 
 ## Development
 
@@ -1193,7 +1313,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 The tests cover the parts that can go wrong without anyone noticing: frontmatter parsing,
 escaping, slots, receipts, claims and the write lock (including separate processes that start at the same moment, and a holder that is killed),
 approvals, the measured number, the checks against a local web server, the precheck, moving files,
-the schedule files and the generated workflows. The calls to LinkedIn
+the schedule files, the generated workflows and the `.gitignore` that `init` writes. The calls to LinkedIn
 itself are not unit tested. `status --online` is the safe way to check them.
 
 A test run cannot post. `publish`, `place_comment`, `place_reply`, `read_comments` and the `dma` downloads refuse while

@@ -11,6 +11,8 @@ import datetime as dt
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import templates
+
 LOCAL_START_HOUR = 6   # first local hour in which the workflow looks for due posts
 LOCAL_END_HOUR = 22    # last local hour (inclusive)
 
@@ -146,17 +148,7 @@ jobs:
           linkedin-publisher status --fail-days {warn_days}
 """
 
-GITIGNORE = """\
-# GitHub Actions mode: the queue, published posts and receipts ARE committed.
-# Receipts must stay in git, they are what stops a post from going out twice.
-.env
-.linkedin-tokens.json
-.publisher.lock
-publisher.log
-schedule.log
-.last-check
-.token-warned
-"""
+GITIGNORE = templates.gitignore(commit_receipts=True)
 
 
 def workflows(tz_name: str, version: str, warn_days: int = 7) -> dict[str, str]:
