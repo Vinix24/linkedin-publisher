@@ -1,4 +1,9 @@
 """Files that `linkedin-publisher init` writes into a new folder."""
+from pathlib import PurePath
+
+from .config import (ENV_FILE, HEARTBEAT_FILE, LOCK_FILE, LOG_FILE, QUOTA_FILE, RECEIPTS_DIR, SCHEDULE_LOG,
+                     TOKEN_WARNED_FILE, TOKENS_FILES)
+from .dma import DEFAULT_OUT as DMA_OUT
 
 CONFIG = """\
 # linkedin-publisher configuration. Paths are relative to this file.
@@ -82,13 +87,19 @@ Everything above the line with three dashes is the post.
 Everything from the line with three dashes down is private and is never posted.
 """
 
-GITIGNORE = """\
-.env
-.linkedin-tokens.json
-.receipts/
-.publisher.lock
-publisher.log
-schedule.log
-.last-check
-.token-warned
-"""
+def gitignore(commit_receipts: bool = False) -> str:
+    """The .gitignore of ``init``: every secret, log and state file the tool writes under its default name, and the
+    default folder of the ``dma`` downloads. The names come from the defaults in config, so a new default cannot stay
+    out of it. With ``commit_receipts`` (GitHub Actions mode) the receipts are left in: they are what stops a post
+    from going out twice."""
+    names = [ENV_FILE, *TOKENS_FILES.values(), *([] if commit_receipts else [f"{RECEIPTS_DIR}/"]),
+             LOCK_FILE, LOG_FILE, SCHEDULE_LOG, HEARTBEAT_FILE, TOKEN_WARNED_FILE,
+             f"{PurePath(QUOTA_FILE).stem}.*",       # the counter, its lock and its temporary files
+             f"{DMA_OUT}/"]
+    header = ("# GitHub Actions mode: the queue, published posts and receipts ARE committed.\n"
+              "# Receipts must stay in git, they are what stops a post from going out twice.\n"
+              if commit_receipts else "# Secrets, local state and downloaded data. Never commit these.\n")
+    return header + "\n".join(names) + "\n"
+
+
+GITIGNORE = gitignore()

@@ -23,6 +23,20 @@ RESERVED_FIELDS = {"status", "slot", "slot_time", "format", "alt_text", "video_t
                    "comment_urn", "comment_error", "comment_delay", "comment_due", "author"}
 
 
+# The files the tool writes next to publisher.toml when the config names no other place. The .gitignore that
+# `init` writes is built from these names (templates.gitignore), so a new default cannot stay out of it.
+ENV_FILE = ".env"
+TOKENS_FILES = {"main": ".linkedin-tokens.json", "community": ".linkedin-community-tokens.json",
+                "portability": ".linkedin-portability-tokens.json"}
+RECEIPTS_DIR = ".receipts"
+LOCK_FILE = ".publisher.lock"
+LOG_FILE = "publisher.log"
+HEARTBEAT_FILE = ".last-check"
+TOKEN_WARNED_FILE = ".token-warned"     # next to the heartbeat file
+SCHEDULE_LOG = "schedule.log"           # next to publisher.toml
+QUOTA_FILE = ".community-quota.json"    # next to the lock file; its lock and temporary files share the stem
+
+
 COMMUNITY_SCOPES = ("r_basicprofile w_member_social w_member_social_feed "
                     "r_member_postAnalytics r_member_profileAnalytics")
 # Posting as a page. Asked for only when a page is configured, so a community login without pages keeps its scopes.
@@ -107,7 +121,7 @@ class Config:
 
     @property
     def quota_file(self) -> Path:
-        return self.lock_file.parent / ".community-quota.json"
+        return self.lock_file.parent / QUOTA_FILE
 
 
 def find_config(explicit: str | None) -> Path | None:
@@ -331,10 +345,10 @@ def load_config(explicit: str | None = None) -> Config:
     if pages and PAGE_SCOPE not in scopes.split():
         scopes += f" {PAGE_SCOPE}"
 
-    tokens_file = resolve("tokens_file", ".linkedin-tokens.json")
-    community_tokens_file = (resolve("tokens_file", ".linkedin-community-tokens.json", community)
+    tokens_file = resolve("tokens_file", TOKENS_FILES["main"])
+    community_tokens_file = (resolve("tokens_file", TOKENS_FILES["community"], community)
                              if community is not None else None)
-    portability_tokens_file = (resolve("tokens_file", ".linkedin-portability-tokens.json", portability)
+    portability_tokens_file = (resolve("tokens_file", TOKENS_FILES["portability"], portability)
                                if portability is not None else None)
     _one_token_file_per_app({"main": tokens_file, "community": community_tokens_file,
                              "portability": portability_tokens_file})
@@ -343,12 +357,12 @@ def load_config(explicit: str | None = None) -> Config:
         root=root,
         queue_dir=resolve("queue", "queue"),
         published_dir=resolve("published", "published"),
-        env_file=resolve("env_file", ".env"),
+        env_file=resolve("env_file", ENV_FILE),
         tokens_file=tokens_file,
-        receipts_dir=resolve("receipts", ".receipts"),
-        lock_file=resolve("lock_file", ".publisher.lock"),
-        log_file=resolve("log_file", "publisher.log"),
-        heartbeat_file=resolve("heartbeat_file", ".last-check"),
+        receipts_dir=resolve("receipts", RECEIPTS_DIR),
+        lock_file=resolve("lock_file", LOCK_FILE),
+        log_file=resolve("log_file", LOG_FILE),
+        heartbeat_file=resolve("heartbeat_file", HEARTBEAT_FILE),
         ready_status=str(fm.get("ready_status", "queued")),
         published_status=str(fm.get("published_status", "published")),
         expires_key=expires_key,

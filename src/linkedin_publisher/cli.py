@@ -18,7 +18,7 @@ from typing import Callable, Iterator
 
 from . import (__version__, api, approval, checks, claims, cloud, dma, firstcomment, linkcomment, littletext,
                measures, precheck, postqueue as queue, queuelist, quota, reschedule, schedule, templates, transport, writelock)
-from .config import DEFAULT_CONFIG_NAME, Config, ConfigError, load_config
+from .config import DEFAULT_CONFIG_NAME, SCHEDULE_LOG, TOKEN_WARNED_FILE, Config, ConfigError, load_config
 
 TOKEN_WARN_DAYS = 7
 NOTIFY_HOOK_TIMEOUT = 30
@@ -289,7 +289,7 @@ def cmd_schedule(cfg: Config, action: str, auto: bool) -> None:
         raise api.PublisherError("schedule needs a config file. Run it next to publisher.toml "
                                  "or pass --config.")
     if action == "install":
-        where = schedule.install(cfg.config_path, auto, cfg.root / "schedule.log")
+        where = schedule.install(cfg.config_path, auto, cfg.root / SCHEDULE_LOG)
         mode = "posts automatically when a post is due" if auto else "notifies you when a post is due"
         print(f"Installed {where}. Every 15 minutes it {mode}.")
         print("It only runs while this computer is on. For a computer that may be off, "
@@ -342,7 +342,7 @@ def warn_token_once_a_day(cfg: Config, now: dt.datetime, log) -> None:
     days = api.token_days_left(cfg, now)
     if days is None or days > TOKEN_WARN_DAYS:
         return
-    marker = cfg.heartbeat_file.with_name(".token-warned")
+    marker = cfg.heartbeat_file.with_name(TOKEN_WARNED_FILE)
     today = now.date().isoformat()
     try:
         if marker.exists() and marker.read_text(encoding="utf-8").strip() == today:
